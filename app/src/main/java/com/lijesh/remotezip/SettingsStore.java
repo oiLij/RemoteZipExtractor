@@ -9,7 +9,6 @@ import org.json.JSONArray;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -22,6 +21,8 @@ import java.util.zip.CRC32;
 
 public class SettingsStore {
     private static final String PREFS_NAME = "remote_zip_settings";
+    private static final String KEY_BASE_DIR = "base_dir";
+    private static final String KEY_LAST_URL = "last_url";
     private static final String KEY_LAST_FOLDER = "last_folder";
     private static final String KEY_PREV_SELECTION = "previous_selection";
     private static final String KEY_PREV_FINGERPRINT = "previous_archive_fingerprint";
@@ -33,9 +34,31 @@ public class SettingsStore {
         this.prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
     }
 
-    public static File getBaseDestDir() {
+    public static File getDefaultBaseDir() {
         File downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
         return new File(new File(downloads, "ADM"), "ZIP Episodes");
+    }
+
+    public File getBaseDir() {
+        String saved = prefs.getString(KEY_BASE_DIR, "");
+        if (saved != null && !saved.trim().isEmpty()) {
+            return new File(saved.trim());
+        }
+        return getDefaultBaseDir();
+    }
+
+    public void saveBaseDir(File dir) {
+        if (dir != null) {
+            prefs.edit().putString(KEY_BASE_DIR, dir.getAbsolutePath()).apply();
+        }
+    }
+
+    public String getLastUrl() {
+        return prefs.getString(KEY_LAST_URL, "");
+    }
+
+    public void saveLastUrl(String url) {
+        prefs.edit().putString(KEY_LAST_URL, url != null ? url.trim() : "").apply();
     }
 
     public static String sanitizeFolderName(String raw) {
@@ -50,6 +73,12 @@ public class SettingsStore {
 
     public void saveLastFolder(String folder) {
         prefs.edit().putString(KEY_LAST_FOLDER, sanitizeFolderName(folder)).apply();
+    }
+
+    public File resolveOutputDir(String subFolder) {
+        File base = getBaseDir();
+        String cleanSub = sanitizeFolderName(subFolder);
+        return cleanSub.isEmpty() ? base : new File(base, cleanSub);
     }
 
     public String getPreviousFingerprint() {
@@ -72,13 +101,14 @@ public class SettingsStore {
         return result;
     }
 
-    public void saveSelection(String folder, String fingerprint, List<ZipEntryInfo> selected) {
+    public void saveSelection(String url, String subFolder, String fingerprint, List<ZipEntryInfo> selected) {
         JSONArray arr = new JSONArray();
         for (ZipEntryInfo info : selected) {
             arr.put(info.entryKey);
         }
         prefs.edit()
-                .putString(KEY_LAST_FOLDER, sanitizeFolderName(folder))
+                .putString(KEY_LAST_URL, url != null ? url.trim() : "")
+                .putString(KEY_LAST_FOLDER, sanitizeFolderName(subFolder))
                 .putString(KEY_PREV_FINGERPRINT, fingerprint)
                 .putString(KEY_PREV_SELECTION, arr.toString())
                 .apply();
