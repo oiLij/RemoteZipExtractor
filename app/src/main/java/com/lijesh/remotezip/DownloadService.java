@@ -42,6 +42,7 @@ public class DownloadService extends Service {
 
     public interface UiCallback {
         void onProgress(ZipDownloadEngine.ProgressState state);
+        void onFileVerified(ZipEntryInfo info);
         void onComplete(int totalVerified);
         void onError(String message);
         void onCancelled();
@@ -71,11 +72,13 @@ public class DownloadService extends Service {
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
     private NotificationManager notifManager;
+    private SettingsStore settingsStore;
 
     @Override
     public void onCreate() {
         super.onCreate();
         activeInstance = this;
+        settingsStore = new SettingsStore(this);
         notifManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         createChannel();
     }
@@ -97,6 +100,7 @@ public class DownloadService extends Service {
                     lastState.paused = nextPause;
                     if (!nextPause) lastState.expiredLink = false;
                     lastState.status = nextPause ? "Paused" : "Downloading";
+                    if (nextPause) persistCurrentPartial(lastState, pendingDestDir);
                     notifManager.notify(NOTIF_ID, buildNotification(lastState));
                     UiCallback cb = uiCallback;
                     if (cb != null) cb.onProgress(lastState);
@@ -129,6 +133,7 @@ public class DownloadService extends Service {
 
         final String url = pendingUrl;
         final File destDir = pendingDestDir;
+        final String folderName = destDir != null ? destDir.getName() : "";
         final List<ZipEntryInfo> list = new ArrayList<>(pendingEntries);
 
         RemoteZipReader reader = new RemoteZipReader();
@@ -138,13 +143,24 @@ public class DownloadService extends Service {
             @Override
             public void onProgress(ZipDownloadEngine.ProgressState state) {
                 lastState = state;
+                if (state.expiredLink) {
+                    persistCurrentPartial(state, destDir);
+                }
                 notifManager.notify(NOTIF_ID, buildNotification(state));
                 UiCallback cb = uiCallback;
                 if (cb != null) cb.onProgress(state);
             }
 
             @Override
+            public void onFileVerified(ZipEntryInfo info) {
+                settingsStore.addRecentCompleted(info.baseName, info.fileSize, folderName);
+                UiCallback cb = uiCallback;
+                if (cb != null) cb.onFileVerified(info);
+            }
+
+            @Override
             public void onComplete(int totalVerified) {
+                settingsStore.clearPartialFile();
                 isRunning = false;
                 lastState = null;
                 releaseLocks();
@@ -160,6 +176,7 @@ public class DownloadService extends Service {
 
             @Override
             public void onError(String message) {
+                persistCurrentPartial(lastState, destDir);
                 isRunning = false;
                 lastState = null;
                 releaseLocks();
@@ -172,6 +189,7 @@ public class DownloadService extends Service {
 
             @Override
             public void onCancelled() {
+                persistCurrentPartial(lastState, destDir);
                 isRunning = false;
                 lastState = null;
                 releaseLocks();
@@ -181,6 +199,13 @@ public class DownloadService extends Service {
                 stopSelf();
             }
         }), "ZipDownloadThread").start();
+    }
+
+    private void persistCurrentPartial(ZipDownloadEngine.ProgressState s, File destDir) {
+        if (s != null && s.currentFilename != null && s.currentBytes > 0 && s.currentBytes < s.currentTotalBytes) {
+            String folder = destDir != null ? destDir.getName() : "";
+            settingsStore.savePartialFile(s.currentFilename, s.currentBytes, s.currentTotalBytes, folder);
+        }
     }
 
     private void stopSelfSafely() {
@@ -224,15 +249,24 @@ public class DownloadService extends Service {
         }
     }
 
+    private static String formatNotifBytes(long n) {
+        if (n >= 1_000_000_000L) {
+            return String.format(Locale.US, "%.2f GB", n / 1_000_000_000.0);
+        }
+        return String.format(Locale.US, "%.0f MB", n / 1_000_000.0);
+    }
+
     private Notification buildNotification(ZipDownloadEngine.ProgressState s) {
         int pct = s.currentTotalBytes > 0
                 ? (int) Math.min(100, (s.currentBytes * 100L) / s.currentTotalBytes) : 0;
         String speedStr = s.expiredLink ? "LINK EXPIRED"
                 : (s.paused ? "PAUSED"
                 : String.format(Locale.US, "%.2f MB/s", s.speedBytesPerSec / 1_000_000.0));
-        String title = String.format(Locale.US, "[%d/%d] %d%% • %s",
-                s.currentIndex, s.totalFiles, pct, speedStr);
-        String text = s.currentFilename + " • " + s.status;
+        String sizePart = formatNotifBytes(s.currentBytes) + " / " + formatNotifBytes(s.currentTotalBytes);
+        String title = String.format(Locale.US, "[%d/%d] %s • %s",
+                s.currentIndex, s.totalFiles, sizePart, speedStr);
+        String text = String.format(Locale.US, "%d%% • %s • %s",
+                pct, s.currentFilename, s.status);
 
         Intent openIntent = new Intent(this, MainActivity.class);
         PendingIntent openPi = PendingIntent.getActivity(
