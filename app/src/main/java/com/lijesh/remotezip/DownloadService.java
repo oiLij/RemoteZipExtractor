@@ -1,0 +1,262 @@
+package com.lijesh.remotezip;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.net.wifi.WifiManager;
+import android.os.Build;
+import android.os.IBinder;
+import android.os.PowerManager;
+
+import androidx.annotation.Nullable;
+import androidx.core.app.NotificationCompat;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+public class DownloadService extends Service {
+    public static final String CHANNEL_ID = "remote_zip_dl_channel";
+    public static final int NOTIF_ID = 1001;
+
+    public static final String ACTION_START = "com.lijesh.remotezip.START";
+    public static final String ACTION_TOGGLE_PAUSE = "com.lijesh.remotezip.TOGGLE_PAUSE";
+    public static final String ACTION_STOP = "com.lijesh.remotezip.STOP";
+
+    public static volatile String pendingUrl;
+    public static volatile File pendingDestDir;
+    public static volatile List<ZipEntryInfo> pendingEntries = new ArrayList<>();
+    public static volatile boolean isRunning = false;
+    public static volatile ZipDownloadEngine.ProgressState lastState;
+
+    private static volatile UiCallback uiCallback;
+
+    public interface UiCallback {
+        void onProgress(ZipDownloadEngine.ProgressState state);
+        void onComplete(int totalVerified);
+        void onError(String message);
+        void onCancelled();
+    }
+
+    public static void setUiCallback(UiCallback callback) {
+        uiCallback = callback;
+    }
+
+    private ZipDownloadEngine engine;
+    private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
+    private NotificationManager notifManager;
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        notifManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        createChannel();
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent == null || intent.getAction() == null) return START_NOT_STICKY;
+
+        String action = intent.getAction();
+        if (ACTION_START.equals(action)) {
+            if (!isRunning) {
+                startDownloadTask();
+            }
+        } else if (ACTION_TOGGLE_PAUSE.equals(action)) {
+            if (engine != null) {
+                boolean nextPause = !engine.isPaused();
+                engine.setPaused(nextPause);
+                if (lastState != null) {
+                    lastState.paused = nextPause;
+                    lastState.status = nextPause ? "Paused" : "Downloading";
+                    notifManager.notify(NOTIF_ID, buildNotification(lastState));
+                    UiCallback cb = uiCallback;
+                    if (cb != null) cb.onProgress(lastState);
+                }
+            }
+        } else if (ACTION_STOP.equals(action)) {
+            if (engine != null) {
+                engine.cancel();
+            } else {
+                stopSelfSafely();
+            }
+        }
+        return START_NOT_STICKY;
+    }
+
+    private void startDownloadTask() {
+        isRunning = true;
+        acquireLocks();
+
+        Notification initial = buildBasicNotification("Starting download...", "Preparing workers", false);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(NOTIF_ID, initial, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        } else {
+            startForeground(NOTIF_ID, initial);
+        }
+
+        final String url = pendingUrl;
+        final File destDir = pendingDestDir;
+        final List<ZipEntryInfo> list = new ArrayList<>(pendingEntries);
+
+        RemoteZipReader reader = new RemoteZipReader();
+        engine = new ZipDownloadEngine(reader);
+
+        new Thread(() -> engine.downloadAll(url, destDir, list, new ZipDownloadEngine.Listener() {
+            @Override
+            public void onProgress(ZipDownloadEngine.ProgressState state) {
+                lastState = state;
+                notifManager.notify(NOTIF_ID, buildNotification(state));
+                UiCallback cb = uiCallback;
+                if (cb != null) cb.onProgress(state);
+            }
+
+            @Override
+            public void onComplete(int totalVerified) {
+                isRunning = false;
+                lastState = null;
+                releaseLocks();
+                stopForeground(STOP_FOREGROUND_DETACH);
+                notifManager.notify(NOTIF_ID, buildDoneNotification(
+                        "Download Complete",
+                        "All " + totalVerified + " file(s) verified (CRC32 OK)."
+                ));
+                UiCallback cb = uiCallback;
+                if (cb != null) cb.onComplete(totalVerified);
+                stopSelf();
+            }
+
+            @Override
+            public void onError(String message) {
+                isRunning = false;
+                lastState = null;
+                releaseLocks();
+                stopForeground(STOP_FOREGROUND_DETACH);
+                notifManager.notify(NOTIF_ID, buildDoneNotification("Download Error", message));
+                UiCallback cb = uiCallback;
+                if (cb != null) cb.onError(message);
+                stopSelf();
+            }
+
+            @Override
+            public void onCancelled() {
+                isRunning = false;
+                lastState = null;
+                releaseLocks();
+                stopForeground(STOP_FOREGROUND_REMOVE);
+                UiCallback cb = uiCallback;
+                if (cb != null) cb.onCancelled();
+                stopSelf();
+            }
+        }), "ZipDownloadThread").start();
+    }
+
+    private void stopSelfSafely() {
+        isRunning = false;
+        releaseLocks();
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelf();
+    }
+
+    private void acquireLocks() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RemoteZip::DownloadWakeLock");
+                wakeLock.acquire(6 * 60 * 60 * 1000L);
+            }
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm != null) {
+                wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "RemoteZip::WifiLock");
+                wifiLock.acquire();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void releaseLocks() {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        } catch (Exception ignored) {}
+        try {
+            if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+        } catch (Exception ignored) {}
+    }
+
+    private void createChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationChannel ch = new NotificationChannel(
+                    CHANNEL_ID, "ZIP Downloads", NotificationManager.IMPORTANCE_LOW);
+            ch.setDescription("Live progress for remote ZIP extraction");
+            notifManager.createNotificationChannel(ch);
+        }
+    }
+
+    private Notification buildNotification(ZipDownloadEngine.ProgressState s) {
+        int pct = s.currentTotalBytes > 0
+                ? (int) Math.min(100, (s.currentBytes * 100L) / s.currentTotalBytes) : 0;
+        String speedStr = s.paused ? "PAUSED"
+                : String.format(Locale.US, "%.2f MB/s", s.speedBytesPerSec / 1_000_000.0);
+        String title = String.format(Locale.US, "[%d/%d] %d%% • %s",
+                s.currentIndex, s.totalFiles, pct, speedStr);
+        String text = s.currentFilename + " • " + s.status;
+
+        Intent openIntent = new Intent(this, MainActivity.class);
+        PendingIntent openPi = PendingIntent.getActivity(
+                this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+
+        Intent pauseIntent = new Intent(this, DownloadService.class).setAction(ACTION_TOGGLE_PAUSE);
+        PendingIntent pausePi = PendingIntent.getService(
+                this, 1, pauseIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+
+        Intent stopIntent = new Intent(this, DownloadService.class).setAction(ACTION_STOP);
+        PendingIntent stopPi = PendingIntent.getService(
+                this, 2, stopIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+
+        return new NotificationCompat.Builder(this, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setProgress(100, pct, false)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(openPi)
+                .addAction(s.paused ? android.R.drawable.ic_media_play : android.R.drawable.ic_media_pause,
+                        s.paused ? "Resume" : "Pause", pausePi)
+                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPi)
+                .build();
+    }
+
+    private Notification buildBasicNotification(String title, String text, boolean done) {
+        return new NotificationCompat.Builder(this, CHANNEL_ID)
+                .setSmallIcon(done ? android.R.drawable.stat_sys_download_done : android.R.drawable.stat_sys_download)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setOngoing(!done)
+                .setOnlyAlertOnce(true)
+                .build();
+    }
+
+    private Notification buildDoneNotification(String title, String text) {
+        return buildBasicNotification(title, text, true);
+    }
+
+    @Nullable
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override
+    public void onDestroy() {
+        releaseLocks();
+        super.onDestroy();
+    }
+}
