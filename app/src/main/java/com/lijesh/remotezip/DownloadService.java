@@ -32,6 +32,8 @@ public class DownloadService extends Service {
     public static volatile String pendingUrl;
     public static volatile File pendingDestDir;
     public static volatile List<ZipEntryInfo> pendingEntries = new ArrayList<>();
+    public static volatile int pendingWorkers = ZipDownloadEngine.DEFAULT_WORKERS;
+    public static volatile long pendingChunkSizeBytes = ZipDownloadEngine.DEFAULT_PART_SIZE;
     public static volatile boolean isRunning = false;
     public static volatile ZipDownloadEngine.ProgressState lastState;
 
@@ -54,6 +56,14 @@ public class DownloadService extends Service {
         DownloadService inst = activeInstance;
         if (inst != null && inst.engine != null) {
             inst.engine.updateUrl(newUrl);
+            if (lastState != null) {
+                lastState.expiredLink = false;
+                lastState.paused = false;
+                lastState.status = "Downloading";
+                inst.notifManager.notify(NOTIF_ID, inst.buildNotification(lastState));
+                UiCallback cb = uiCallback;
+                if (cb != null) cb.onProgress(lastState);
+            }
         }
     }
 
@@ -85,6 +95,7 @@ public class DownloadService extends Service {
                 engine.setPaused(nextPause);
                 if (lastState != null) {
                     lastState.paused = nextPause;
+                    if (!nextPause) lastState.expiredLink = false;
                     lastState.status = nextPause ? "Paused" : "Downloading";
                     notifManager.notify(NOTIF_ID, buildNotification(lastState));
                     UiCallback cb = uiCallback;
@@ -105,7 +116,11 @@ public class DownloadService extends Service {
         isRunning = true;
         acquireLocks();
 
-        Notification initial = buildBasicNotification("Starting download...", "Preparing 6 workers", false);
+        int workers = pendingWorkers;
+        long chunkSize = pendingChunkSizeBytes;
+
+        Notification initial = buildBasicNotification(
+                "Starting download...", "Preparing " + workers + " workers", false);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(NOTIF_ID, initial, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
         } else {
@@ -117,7 +132,7 @@ public class DownloadService extends Service {
         final List<ZipEntryInfo> list = new ArrayList<>(pendingEntries);
 
         RemoteZipReader reader = new RemoteZipReader();
-        engine = new ZipDownloadEngine(reader);
+        engine = new ZipDownloadEngine(reader, workers, chunkSize);
 
         new Thread(() -> engine.downloadAll(url, destDir, list, new ZipDownloadEngine.Listener() {
             @Override
@@ -212,8 +227,9 @@ public class DownloadService extends Service {
     private Notification buildNotification(ZipDownloadEngine.ProgressState s) {
         int pct = s.currentTotalBytes > 0
                 ? (int) Math.min(100, (s.currentBytes * 100L) / s.currentTotalBytes) : 0;
-        String speedStr = s.paused ? "PAUSED"
-                : String.format(Locale.US, "%.2f MB/s", s.speedBytesPerSec / 1_000_000.0);
+        String speedStr = s.expiredLink ? "LINK EXPIRED"
+                : (s.paused ? "PAUSED"
+                : String.format(Locale.US, "%.2f MB/s", s.speedBytesPerSec / 1_000_000.0));
         String title = String.format(Locale.US, "[%d/%d] %d%% • %s",
                 s.currentIndex, s.totalFiles, pct, speedStr);
         String text = s.currentFilename + " • " + s.status;
