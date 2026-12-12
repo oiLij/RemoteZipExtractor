@@ -35,6 +35,7 @@ public class DownloadService extends Service {
     public static volatile boolean isRunning = false;
     public static volatile ZipDownloadEngine.ProgressState lastState;
 
+    private static volatile DownloadService activeInstance;
     private static volatile UiCallback uiCallback;
 
     public interface UiCallback {
@@ -48,6 +49,14 @@ public class DownloadService extends Service {
         uiCallback = callback;
     }
 
+    public static void updateActiveUrl(String newUrl) {
+        pendingUrl = newUrl;
+        DownloadService inst = activeInstance;
+        if (inst != null && inst.engine != null) {
+            inst.engine.updateUrl(newUrl);
+        }
+    }
+
     private ZipDownloadEngine engine;
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
@@ -56,6 +65,7 @@ public class DownloadService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        activeInstance = this;
         notifManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         createChannel();
     }
@@ -95,7 +105,7 @@ public class DownloadService extends Service {
         isRunning = true;
         acquireLocks();
 
-        Notification initial = buildBasicNotification("Starting download...", "Preparing workers", false);
+        Notification initial = buildBasicNotification("Starting download...", "Preparing 6 workers", false);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(NOTIF_ID, initial, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
         } else {
@@ -256,6 +266,7 @@ public class DownloadService extends Service {
 
     @Override
     public void onDestroy() {
+        if (activeInstance == this) activeInstance = null;
         releaseLocks();
         super.onDestroy();
     }
