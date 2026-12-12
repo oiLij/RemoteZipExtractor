@@ -34,9 +34,18 @@
                 style="@style/Widget.Material3.Button.TonalButton"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Battery Unrestricted"
+                android:layout_marginEnd="6dp"
+                android:text="Battery"
                 android:textSize="12sp"
                 android:visibility="gone" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnSettings"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Settings"
+                android:textSize="12sp" />
         </LinearLayout>
 
         <com.google.android.material.button.MaterialButtonToggleGroup
@@ -203,15 +212,24 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- File List Card -->
+        <!-- File List Section -->
         <LinearLayout
             android:id="@+id/cardSelection"
             android:layout_width="match_parent"
             android:layout_height="0dp"
             android:layout_weight="1"
             android:orientation="vertical"
-            android:paddingTop="8dp"
+            android:paddingTop="6dp"
             android:visibility="gone">
+
+            <EditText
+                android:id="@+id/etSearch"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="Search filenames (e.g. E01, 1080p, .flac)..."
+                android:inputType="text"
+                android:singleLine="true"
+                android:textSize="13sp" />
 
             <HorizontalScrollView
                 android:layout_width="match_parent"
@@ -274,7 +292,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="horizontal"
-                android:paddingVertical="4dp">
+                android:paddingVertical="2dp">
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/btnResumePrev"
@@ -519,6 +537,14 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
                 android:text="Update Expired Link" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnClearTemp"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="Clear Temp Chunks" />
         </LinearLayout>
     </ScrollView>
 </LinearLayout>
