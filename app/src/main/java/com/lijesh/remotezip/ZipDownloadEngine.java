@@ -26,8 +26,8 @@ import okhttp3.Request;
 import okhttp3.Response;
 
 public class ZipDownloadEngine {
-    public static final long PART_SIZE = 64L * 1024 * 1024;
-    public static final int WORKERS = 6;
+    public static final long DEFAULT_PART_SIZE = 64L * 1024 * 1024;
+    public static final int DEFAULT_WORKERS = 6;
     public static final int RETRIES = 8;
     public static final int READ_SIZE = 1024 * 1024;
 
@@ -37,6 +37,7 @@ public class ZipDownloadEngine {
     public static class ProgressState {
         public double speedBytesPerSec;
         public int activeWorkers;
+        public int configuredWorkers;
         public int currentIndex;
         public int totalFiles;
         public String currentFilename;
@@ -52,6 +53,7 @@ public class ZipDownloadEngine {
         public String lastFinished;
         public String status;
         public boolean paused;
+        public boolean expiredLink;
     }
 
     public interface Listener {
@@ -82,23 +84,33 @@ public class ZipDownloadEngine {
 
     private final RemoteZipReader reader;
     private final OkHttpClient client;
+    private final int workerCount;
+    private final long defaultChunkSize;
     private final AtomicBoolean paused = new AtomicBoolean(false);
+    private final AtomicBoolean expiredLink = new AtomicBoolean(false);
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
     private volatile String currentUrl;
 
-    public ZipDownloadEngine(RemoteZipReader reader) {
+    public ZipDownloadEngine(RemoteZipReader reader, int workerCount, long defaultChunkSize) {
         this.reader = reader;
         this.client = reader.getClient();
+        this.workerCount = Math.max(1, Math.min(12, workerCount));
+        this.defaultChunkSize = defaultChunkSize > 0 ? defaultChunkSize : DEFAULT_PART_SIZE;
     }
 
     public void updateUrl(String newUrl) {
         if (newUrl != null && !newUrl.trim().isEmpty()) {
             this.currentUrl = newUrl.trim();
+            this.expiredLink.set(false);
+            this.paused.set(false);
         }
     }
 
     public void setPaused(boolean pause) {
         paused.set(pause);
+        if (!pause) {
+            expiredLink.set(false);
+        }
     }
 
     public boolean isPaused() {
@@ -108,6 +120,7 @@ public class ZipDownloadEngine {
     public void cancel() {
         cancelled.set(true);
         paused.set(false);
+        expiredLink.set(false);
     }
 
     public void downloadAll(String url, File destDir, List<ZipEntryInfo> selected, Listener listener) {
@@ -156,16 +169,52 @@ public class ZipDownloadEngine {
                     throw new IOException("Unsupported ZIP compression method " + info.compressType + " for " + info.baseName);
                 }
 
-                long dataStart = reader.resolveDataStart(this.currentUrl, info);
                 long payloadSize = (info.compressType == 8) ? info.compressSize : info.fileSize;
+                long dataStart;
+                while (true) {
+                    if (cancelled.get()) {
+                        listener.onCancelled();
+                        return;
+                    }
+                    try {
+                        dataStart = reader.resolveDataStart(this.currentUrl, info);
+                        break;
+                    } catch (IOException headerErr) {
+                        String msg = headerErr.getMessage() != null ? headerErr.getMessage() : "";
+                        if (msg.contains("HTTP 401") || msg.contains("HTTP 403") || msg.contains("HTTP 410")) {
+                            expiredLink.set(true);
+                            paused.set(true);
+                            ProgressState expState = new ProgressState();
+                            expState.configuredWorkers = workerCount;
+                            expState.currentIndex = idx + 1;
+                            expState.totalFiles = selected.size();
+                            expState.currentFilename = info.baseName;
+                            expState.currentTotalBytes = payloadSize;
+                            expState.verifiedCount = verifiedCount;
+                            expState.verifiedBytes = verifiedBytes;
+                            expState.seasonTotalBytes = seasonTotal;
+                            expState.lastFinished = lastFinished;
+                            expState.paused = true;
+                            expState.expiredLink = true;
+                            expState.status = "Link expired — tap Update Expired Link";
+                            listener.onProgress(expState);
+                            waitIfPaused();
+                        } else {
+                            throw headerErr;
+                        }
+                    }
+                }
+
                 File tempDir = info.getTempDir(destDir);
                 if (!tempDir.exists() && !tempDir.mkdirs()) {
                     throw new IOException("Cannot create temp folder: " + tempDir.getAbsolutePath());
                 }
 
+                long effectivePartSize = SettingsStore.detectEffectiveChunkSize(tempDir, payloadSize, defaultChunkSize);
+
                 List<ChunkRange> ranges = new ArrayList<>();
-                for (long offset = 0; offset < payloadSize; offset += PART_SIZE) {
-                    long len = Math.min(PART_SIZE, payloadSize - offset);
+                for (long offset = 0; offset < payloadSize; offset += effectivePartSize) {
+                    long len = Math.min(effectivePartSize, payloadSize - offset);
                     File partFile = new File(tempDir, String.format(Locale.US, "%012d.part", offset));
                     ranges.add(new ChunkRange(dataStart + offset, dataStart + offset + len - 1, partFile));
                 }
@@ -175,7 +224,7 @@ public class ZipDownloadEngine {
                 long lastBytes = countChunkBytes(ranges);
                 double speed = 0.0;
 
-                ExecutorService pool = Executors.newFixedThreadPool(WORKERS);
+                ExecutorService pool = Executors.newFixedThreadPool(workerCount);
                 AtomicInteger activeWorkers = new AtomicInteger(0);
                 List<Future<?>> futures = new ArrayList<>();
 
@@ -217,9 +266,13 @@ public class ZipDownloadEngine {
                             lastTickMs = now;
                         }
 
+                        boolean isExpired = expiredLink.get();
+                        boolean isPaused = paused.get();
+
                         ProgressState ps = new ProgressState();
-                        ps.speedBytesPerSec = paused.get() ? 0.0 : speed;
-                        ps.activeWorkers = activeWorkers.get();
+                        ps.speedBytesPerSec = isPaused ? 0.0 : speed;
+                        ps.activeWorkers = isPaused ? 0 : activeWorkers.get();
+                        ps.configuredWorkers = workerCount;
                         ps.currentIndex = idx + 1;
                         ps.totalFiles = selected.size();
                         ps.currentFilename = info.baseName;
@@ -234,9 +287,15 @@ public class ZipDownloadEngine {
                         ps.verifiedBytes = verifiedBytes;
                         ps.seasonTotalBytes = seasonTotal;
                         ps.lastFinished = lastFinished;
-                        ps.paused = paused.get();
-                        ps.status = paused.get() ? "Paused"
-                                : (info.compressType == 8 ? "Downloading compressed" : "Downloading");
+                        ps.paused = isPaused;
+                        ps.expiredLink = isExpired;
+                        if (isExpired) {
+                            ps.status = "Link expired — tap Update Expired Link";
+                        } else if (isPaused) {
+                            ps.status = "Paused";
+                        } else {
+                            ps.status = (info.compressType == 8 ? "Downloading compressed" : "Downloading");
+                        }
                         listener.onProgress(ps);
 
                         if (doneCount == futures.size()) break;
@@ -256,6 +315,7 @@ public class ZipDownloadEngine {
                 }
 
                 ProgressState verifyState = new ProgressState();
+                verifyState.configuredWorkers = workerCount;
                 verifyState.currentIndex = idx + 1;
                 verifyState.totalFiles = selected.size();
                 verifyState.currentFilename = info.baseName;
@@ -364,8 +424,15 @@ public class ZipDownloadEngine {
                         .header("Accept-Encoding", "identity")
                         .build();
                 try (Response resp = client.newCall(req).execute()) {
-                    if (resp.code() != 206) {
-                        throw new IOException("HTTP " + resp.code() + " (link may have expired)");
+                    int code = resp.code();
+                    if (code == 401 || code == 403 || code == 410) {
+                        expiredLink.set(true);
+                        paused.set(true);
+                        attempt--;
+                        continue;
+                    }
+                    if (code != 206) {
+                        throw new IOException("HTTP " + code + ", expected 206");
                     }
                     String cr = resp.header("Content-Range", "").trim();
                     Matcher m = CONTENT_RANGE_PATTERN.matcher(cr);
