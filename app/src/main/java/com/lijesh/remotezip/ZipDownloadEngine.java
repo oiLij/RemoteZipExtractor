@@ -84,10 +84,17 @@ public class ZipDownloadEngine {
     private final OkHttpClient client;
     private final AtomicBoolean paused = new AtomicBoolean(false);
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
+    private volatile String currentUrl;
 
     public ZipDownloadEngine(RemoteZipReader reader) {
         this.reader = reader;
         this.client = reader.getClient();
+    }
+
+    public void updateUrl(String newUrl) {
+        if (newUrl != null && !newUrl.trim().isEmpty()) {
+            this.currentUrl = newUrl.trim();
+        }
     }
 
     public void setPaused(boolean pause) {
@@ -104,8 +111,8 @@ public class ZipDownloadEngine {
     }
 
     public void downloadAll(String url, File destDir, List<ZipEntryInfo> selected, Listener listener) {
+        this.currentUrl = url;
         try {
-            // Duplicate basename guard
             Set<String> seenNames = new HashSet<>();
             for (ZipEntryInfo info : selected) {
                 String lower = info.baseName.toLowerCase(Locale.ROOT);
@@ -149,7 +156,7 @@ public class ZipDownloadEngine {
                     throw new IOException("Unsupported ZIP compression method " + info.compressType + " for " + info.baseName);
                 }
 
-                long dataStart = reader.resolveDataStart(url, info);
+                long dataStart = reader.resolveDataStart(this.currentUrl, info);
                 long payloadSize = (info.compressType == 8) ? info.compressSize : info.fileSize;
                 File tempDir = info.getTempDir(destDir);
                 if (!tempDir.exists() && !tempDir.mkdirs()) {
@@ -176,7 +183,7 @@ public class ZipDownloadEngine {
                     futures.add(pool.submit(() -> {
                         activeWorkers.incrementAndGet();
                         try {
-                            downloadChunk(url, range);
+                            downloadChunk(range);
                         } finally {
                             activeWorkers.decrementAndGet();
                         }
@@ -196,7 +203,7 @@ public class ZipDownloadEngine {
                         for (Future<?> f : futures) {
                             if (f.isDone()) {
                                 doneCount++;
-                                f.get(); // Propagate worker exceptions immediately
+                                f.get();
                             }
                         }
 
@@ -248,7 +255,6 @@ public class ZipDownloadEngine {
                     return;
                 }
 
-                // Assemble + Decompress + CRC32 Verify
                 ProgressState verifyState = new ProgressState();
                 verifyState.currentIndex = idx + 1;
                 verifyState.totalFiles = selected.size();
@@ -261,7 +267,8 @@ public class ZipDownloadEngine {
                 verifyState.verifiedBytes = verifiedBytes;
                 verifyState.seasonTotalBytes = seasonTotal;
                 verifyState.lastFinished = lastFinished;
-                verifyState.status = (info.compressType == 8) ? "Decompressing & verifying CRC32..." : "Assembling & verifying CRC32...";
+                verifyState.status = (info.compressType == 8)
+                        ? "Decompressing & verifying CRC32..." : "Assembling & verifying CRC32...";
                 listener.onProgress(verifyState);
 
                 File assembling = new File(destDir, info.baseName + ".assembling");
@@ -318,12 +325,12 @@ public class ZipDownloadEngine {
         }
     }
 
-    private void downloadChunk(String url, ChunkRange range) throws IOException {
+    private void downloadChunk(ChunkRange range) throws IOException {
         long expected = range.expectedSize();
         if (range.partFile.isFile() && range.partFile.length() == expected) {
             return;
         }
-        downloadRangeResumable(url, range.start, range.end, range.tmpFile);
+        downloadRangeResumable(range.start, range.end, range.tmpFile);
         if (!range.tmpFile.isFile() || range.tmpFile.length() != expected) {
             throw new IOException("Chunk size mismatch: " + range.tmpFile.getName());
         }
@@ -333,7 +340,7 @@ public class ZipDownloadEngine {
         }
     }
 
-    private void downloadRangeResumable(String url, long start, long end, File path) throws IOException {
+    private void downloadRangeResumable(long start, long end, File path) throws IOException {
         long total = end - start + 1;
         IOException lastError = null;
 
@@ -349,15 +356,16 @@ public class ZipDownloadEngine {
             if (existing == total) return;
 
             long reqStart = start + existing;
+            String activeUrl = this.currentUrl;
             try {
                 Request req = new Request.Builder()
-                        .url(url)
+                        .url(activeUrl)
                         .header("Range", "bytes=" + reqStart + "-" + end)
                         .header("Accept-Encoding", "identity")
                         .build();
                 try (Response resp = client.newCall(req).execute()) {
                     if (resp.code() != 206) {
-                        throw new IOException("HTTP " + resp.code() + ", expected 206");
+                        throw new IOException("HTTP " + resp.code() + " (link may have expired)");
                     }
                     String cr = resp.header("Content-Range", "").trim();
                     Matcher m = CONTENT_RANGE_PATTERN.matcher(cr);
@@ -430,7 +438,7 @@ public class ZipDownloadEngine {
     private long[] decompressAndCrc(List<ChunkRange> ranges, File outFile) throws Exception {
         CRC32 crc = new CRC32();
         long written = 0;
-        Inflater inflater = new Inflater(true); // Raw DEFLATE (-15)
+        Inflater inflater = new Inflater(true);
         byte[] inBuf = new byte[READ_SIZE];
         byte[] outBuf = new byte[READ_SIZE];
         try (FileOutputStream out = new FileOutputStream(outFile)) {
