@@ -7,6 +7,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -17,11 +18,12 @@ import android.provider.DocumentsContract;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.TextWatcher;
+import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
-import android.widget.NumberPicker;
 import android.widget.ProgressBar;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
@@ -40,7 +42,9 @@ import androidx.core.view.WindowInsetsCompat;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
+import com.google.android.material.button.MaterialButton;
 import com.google.android.material.button.MaterialButtonToggleGroup;
+import com.google.android.material.card.MaterialCardView;
 import com.google.android.material.chip.ChipGroup;
 
 import java.io.File;
@@ -61,8 +65,11 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
     private Button btnResumePrev, btnSelectAll, btnStartDownload;
     private Button btnPauseResume, btnUpdateLink, btnStop, btnClearTemp;
     private TextView tvBasePath, tvFullDestPreview, tvArchiveInfo, tvSelectedSummary;
-    private TextView tvDashSpeed, tvDashWorkers, tvDashFile, tvDashFileStats, tvDashSeasonStats, tvDashLast, tvDashDest;
-    private ProgressBar pbInspect, pbFile, pbSeason;
+    private TextView tvDashSpeed, tvDashWorkers, tvDashFile, tvDashFileStats, tvDashSeasonStats, tvDashDest;
+    private TextView tvPartialName, tvPartialStats, tvRecentEmpty;
+    private ProgressBar pbInspect, pbFile, pbSeason, pbPartialFile;
+    private MaterialCardView cardPartialFile, cardRecentFiles;
+    private LinearLayout layoutRecentList;
     private View viewBrowseTab, viewDashboardTab, layoutBottomBar;
     private MaterialButtonToggleGroup toggleTabs;
     private ChipGroup chipGroupFilter;
@@ -98,6 +105,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
 
         refreshDestinationPreview();
         tvDashWorkers.setText("Workers: 0/" + settingsStore.getWorkers());
+        refreshHistoryCards();
 
         if (DownloadService.isRunning && DownloadService.lastState != null) {
             toggleTabs.check(R.id.btnTabDashboard);
@@ -124,6 +132,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         DownloadService.setUiCallback(this);
         updateBatteryButtonVisibility();
         btnClearTemp.setEnabled(!DownloadService.isRunning);
+        refreshHistoryCards();
     }
 
     @Override
@@ -250,8 +259,16 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         tvDashFile = findViewById(R.id.tvDashFile);
         tvDashFileStats = findViewById(R.id.tvDashFileStats);
         tvDashSeasonStats = findViewById(R.id.tvDashSeasonStats);
-        tvDashLast = findViewById(R.id.tvDashLast);
         tvDashDest = findViewById(R.id.tvDashDest);
+
+        cardPartialFile = findViewById(R.id.cardPartialFile);
+        tvPartialName = findViewById(R.id.tvPartialName);
+        pbPartialFile = findViewById(R.id.pbPartialFile);
+        tvPartialStats = findViewById(R.id.tvPartialStats);
+
+        cardRecentFiles = findViewById(R.id.cardRecentFiles);
+        layoutRecentList = findViewById(R.id.layoutRecentList);
+        tvRecentEmpty = findViewById(R.id.tvRecentEmpty);
 
         pbInspect = findViewById(R.id.pbInspect);
         pbFile = findViewById(R.id.pbFile);
@@ -383,24 +400,68 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         int pad = dpToPx(20);
-        root.setPadding(pad, dpToPx(12), pad, dpToPx(4));
+        root.setPadding(pad, dpToPx(14), pad, dpToPx(6));
 
         TextView tvW = new TextView(this);
         tvW.setText("Parallel Workers (1–12):");
         tvW.setTextSize(14f);
+        tvW.setTypeface(null, Typeface.BOLD);
         root.addView(tvW);
 
-        NumberPicker picker = new NumberPicker(this);
-        picker.setMinValue(1);
-        picker.setMaxValue(12);
-        picker.setValue(settingsStore.getWorkers());
-        picker.setWrapSelectorWheel(false);
-        root.addView(picker);
+        final int[] workers = { settingsStore.getWorkers() };
+
+        LinearLayout stepperRow = new LinearLayout(this);
+        stepperRow.setOrientation(LinearLayout.HORIZONTAL);
+        stepperRow.setGravity(Gravity.CENTER);
+        stepperRow.setPadding(0, dpToPx(10), 0, dpToPx(14));
+
+        MaterialButton btnMinus = new MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        btnMinus.setText("−");
+        btnMinus.setTextSize(18f);
+        btnMinus.setMinWidth(dpToPx(54));
+        btnMinus.setEnabled(workers[0] > 1);
+
+        TextView tvCount = new TextView(this);
+        tvCount.setText(String.valueOf(workers[0]));
+        tvCount.setTextSize(22f);
+        tvCount.setTypeface(null, Typeface.BOLD);
+        tvCount.setGravity(Gravity.CENTER);
+        tvCount.setMinWidth(dpToPx(72));
+
+        MaterialButton btnPlus = new MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        btnPlus.setText("+");
+        btnPlus.setTextSize(18f);
+        btnPlus.setMinWidth(dpToPx(54));
+        btnPlus.setEnabled(workers[0] < 12);
+
+        btnMinus.setOnClickListener(v -> {
+            if (workers[0] > 1) {
+                workers[0]--;
+                tvCount.setText(String.valueOf(workers[0]));
+                btnMinus.setEnabled(workers[0] > 1);
+                btnPlus.setEnabled(workers[0] < 12);
+            }
+        });
+
+        btnPlus.setOnClickListener(v -> {
+            if (workers[0] < 12) {
+                workers[0]++;
+                tvCount.setText(String.valueOf(workers[0]));
+                btnMinus.setEnabled(workers[0] > 1);
+                btnPlus.setEnabled(workers[0] < 12);
+            }
+        });
+
+        stepperRow.addView(btnMinus);
+        stepperRow.addView(tvCount);
+        stepperRow.addView(btnPlus);
+        root.addView(stepperRow);
 
         TextView tvC = new TextView(this);
         tvC.setText("Chunk Size (new downloads):");
         tvC.setTextSize(14f);
-        tvC.setPadding(0, dpToPx(10), 0, dpToPx(4));
+        tvC.setTypeface(null, Typeface.BOLD);
+        tvC.setPadding(0, dpToPx(4), 0, dpToPx(4));
         root.addView(tvC);
 
         RadioGroup rg = new RadioGroup(this);
@@ -423,7 +484,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                 .setView(root)
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Save", (d, w) -> {
-                    int chosenWorkers = picker.getValue();
+                    int chosenWorkers = workers[0];
                     int chosenMb = 64;
                     int checkedId = rg.getCheckedRadioButtonId();
                     View checkedView = rg.findViewById(checkedId);
@@ -442,6 +503,70 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                 .show();
     }
 
+    private void refreshHistoryCards() {
+        SettingsStore.PartialItem partial = null;
+        if (DownloadService.isRunning && DownloadService.lastState != null) {
+            ZipDownloadEngine.ProgressState s = DownloadService.lastState;
+            if (s.currentFilename != null && s.currentBytes > 0 && s.currentBytes < s.currentTotalBytes) {
+                String folder = DownloadService.pendingDestDir != null ? DownloadService.pendingDestDir.getName() : "";
+                partial = new SettingsStore.PartialItem(s.currentFilename, s.currentBytes, s.currentTotalBytes, folder);
+            }
+        } else {
+            partial = settingsStore.getPartialFile();
+        }
+
+        ViewGroup.MarginLayoutParams recentLp = (ViewGroup.MarginLayoutParams) cardRecentFiles.getLayoutParams();
+        if (partial != null) {
+            cardPartialFile.setVisibility(View.VISIBLE);
+            int pct = partial.totalBytes > 0
+                    ? (int) Math.min(100, (partial.savedBytes * 100L) / partial.totalBytes) : 0;
+            tvPartialName.setText(partial.name);
+            pbPartialFile.setProgress(pct);
+            String folderTag = !partial.folder.isEmpty() ? " • " + partial.folder : "";
+            tvPartialStats.setText(String.format(Locale.US,
+                    "%s / %s (%d%% saved)%s",
+                    EntryAdapter.formatBytes(partial.savedBytes),
+                    EntryAdapter.formatBytes(partial.totalBytes),
+                    pct, folderTag));
+            recentLp.topMargin = dpToPx(18);
+        } else {
+            cardPartialFile.setVisibility(View.GONE);
+            recentLp.topMargin = dpToPx(12);
+        }
+        cardRecentFiles.setLayoutParams(recentLp);
+
+        List<SettingsStore.RecentItem> recents = settingsStore.getRecentCompleted();
+        layoutRecentList.removeAllViews();
+        if (recents.isEmpty()) {
+            tvRecentEmpty.setVisibility(View.VISIBLE);
+        } else {
+            tvRecentEmpty.setVisibility(View.GONE);
+            for (int i = 0; i < recents.size(); i++) {
+                SettingsStore.RecentItem item = recents.get(i);
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.VERTICAL);
+                row.setPadding(0, i == 0 ? 0 : dpToPx(8), 0, 0);
+
+                TextView tvName = new TextView(this);
+                tvName.setText("✓ " + item.name);
+                tvName.setTextSize(13f);
+                tvName.setTypeface(null, Typeface.BOLD);
+                tvName.setSingleLine(true);
+                tvName.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+                row.addView(tvName);
+
+                TextView tvMeta = new TextView(this);
+                String folderPart = !item.folder.isEmpty() ? " • " + item.folder : "";
+                tvMeta.setText(EntryAdapter.formatBytes(item.size) + folderPart);
+                tvMeta.setTextSize(11.5f);
+                tvMeta.setAlpha(0.75f);
+                row.addView(tvMeta);
+
+                layoutRecentList.addView(row);
+            }
+        }
+    }
+
     private void promptClearTempChunks() {
         if (DownloadService.isRunning) {
             Toast.makeText(this, "Stop active download before clearing temp chunks", Toast.LENGTH_SHORT).show();
@@ -451,12 +576,16 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         File destDir = settingsStore.resolveOutputDir(subFolder);
         File tempRoot = new File(destDir, "Temporary Downloads");
         if (!tempRoot.exists() || !tempRoot.isDirectory()) {
+            settingsStore.clearPartialFile();
+            refreshHistoryCards();
             Toast.makeText(this, "No temporary chunks found in output folder", Toast.LENGTH_SHORT).show();
             return;
         }
         long tempBytes = calculateDirSize(tempRoot);
         if (tempBytes <= 0) {
             deleteRecursive(tempRoot);
+            settingsStore.clearPartialFile();
+            refreshHistoryCards();
             Toast.makeText(this, "Empty temp folder cleaned", Toast.LENGTH_SHORT).show();
             return;
         }
@@ -468,6 +597,8 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Delete Chunks", (d, w) -> {
                     deleteRecursive(tempRoot);
+                    settingsStore.clearPartialFile();
+                    refreshHistoryCards();
                     if (currentIndex != null) {
                         SettingsStore.scanLocalStatus(destDir, currentIndex.entries, settingsStore.getChunkSizeBytes());
                         adapter.notifyDataSetChanged();
@@ -503,6 +634,9 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         viewBrowseTab.setVisibility(showBrowse ? View.VISIBLE : View.GONE);
         layoutBottomBar.setVisibility(showBrowse && currentIndex != null ? View.VISIBLE : View.GONE);
         viewDashboardTab.setVisibility(showBrowse ? View.GONE : View.VISIBLE);
+        if (!showBrowse) {
+            refreshHistoryCards();
+        }
     }
 
     private void refreshDestinationPreview() {
@@ -656,11 +790,29 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                 SettingsStore.scanLocalStatus(destDir, index.entries, defaultChunkSize);
                 Set<String> prevIds = settingsStore.getPreviousSelection(index.fingerprint);
 
+                ZipEntryInfo latestPartialOnDisk = null;
+                long latestPartialSaved = 0;
+                for (ZipEntryInfo item : index.entries) {
+                    if (item.localStatus.startsWith("PARTIAL")) {
+                        latestPartialOnDisk = item;
+                        latestPartialSaved = SettingsStore.getSavedChunkBytes(item, destDir, defaultChunkSize);
+                    }
+                }
+                final ZipEntryInfo diskPartial = latestPartialOnDisk;
+                final long diskSaved = latestPartialSaved;
+
                 runOnUiThread(() -> {
                     pbInspect.setVisibility(View.GONE);
                     btnInspect.setEnabled(true);
                     currentIndex = index;
                     previousSelectionIds = prevIds;
+
+                    if (diskPartial != null && !DownloadService.isRunning) {
+                        long totalPayload = (diskPartial.compressType == 8)
+                                ? diskPartial.compressSize : diskPartial.fileSize;
+                        settingsStore.savePartialFile(diskPartial.baseName, diskSaved, totalPayload, destDir.getName());
+                        refreshHistoryCards();
+                    }
 
                     tvArchiveInfo.setText(String.format(Locale.US,
                             "ZIP Size: %s • %d file(s) found",
@@ -826,12 +978,13 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                     s.verifiedCount, s.totalFiles,
                     EntryAdapter.formatBytes(overallBytes),
                     EntryAdapter.formatBytes(s.seasonTotalBytes), seasonPct));
-            tvDashLast.setText("Last finished: " + (s.lastFinished != null ? s.lastFinished : "None yet"));
             if (DownloadService.pendingDestDir != null) {
                 tvDashDest.setText("Saving to: " + DownloadService.pendingDestDir.getAbsolutePath());
             }
             btnPauseResume.setText(s.paused ? "Resume" : "Pause");
             btnClearTemp.setEnabled(false);
+
+            refreshHistoryCards();
 
             if (s.expiredLink && !expiredPromptShown) {
                 expiredPromptShown = true;
@@ -841,12 +994,18 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
     }
 
     @Override
+    public void onFileVerified(ZipEntryInfo info) {
+        runOnUiThread(this::refreshHistoryCards);
+    }
+
+    @Override
     public void onComplete(int totalVerified) {
         runOnUiThread(() -> {
             Toast.makeText(this, "All " + totalVerified + " file(s) CRC32 verified!", Toast.LENGTH_LONG).show();
             tvDashSpeed.setText("COMPLETED ✓ (" + totalVerified + " file(s) verified)");
             tvDashWorkers.setText("Workers: 0/" + settingsStore.getWorkers());
             btnClearTemp.setEnabled(true);
+            refreshHistoryCards();
             updateSelectedSummary();
         });
     }
@@ -858,6 +1017,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
             tvDashSpeed.setText("Error: " + message);
             tvDashWorkers.setText("Tap Update Expired Link if URL expired");
             btnClearTemp.setEnabled(true);
+            refreshHistoryCards();
             updateSelectedSummary();
         });
     }
@@ -869,6 +1029,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
             tvDashSpeed.setText("Stopped (chunks saved for resume)");
             tvDashWorkers.setText("Workers: 0/" + settingsStore.getWorkers());
             btnClearTemp.setEnabled(true);
+            refreshHistoryCards();
             updateSelectedSummary();
         });
     }
