@@ -12,6 +12,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.PowerManager;
+import android.os.StatFs;
 import android.provider.DocumentsContract;
 import android.provider.Settings;
 import android.text.Editable;
@@ -20,7 +21,10 @@ import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.NumberPicker;
 import android.widget.ProgressBar;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -46,12 +50,16 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class MainActivity extends AppCompatActivity implements DownloadService.UiCallback {
-    private EditText etUrl, etSubfolder;
-    private Button btnPaste, btnClearUrl, btnPickFolder, btnInspect, btnBattery;
+    private static final Pattern URL_EXTRACT_PATTERN = Pattern.compile("https?://\\S+");
+
+    private EditText etUrl, etSubfolder, etSearch;
+    private Button btnPaste, btnClearUrl, btnPickFolder, btnInspect, btnSettings, btnBattery;
     private Button btnResumePrev, btnSelectAll, btnStartDownload;
-    private Button btnPauseResume, btnUpdateLink, btnStop;
+    private Button btnPauseResume, btnUpdateLink, btnStop, btnClearTemp;
     private TextView tvBasePath, tvFullDestPreview, tvArchiveInfo, tvSelectedSummary;
     private TextView tvDashSpeed, tvDashWorkers, tvDashFile, tvDashFileStats, tvDashSeasonStats, tvDashLast, tvDashDest;
     private ProgressBar pbInspect, pbFile, pbSeason;
@@ -65,6 +73,8 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
     private RemoteZipReader.ArchiveIndex currentIndex;
     private Set<String> previousSelectionIds;
     private String currentFilter = "all";
+    private String searchQuery = "";
+    private boolean expiredPromptShown = false;
 
     private ActivityResultLauncher<Intent> folderPickerLauncher;
 
@@ -87,6 +97,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         if (!lastSub.isEmpty()) etSubfolder.setText(lastSub);
 
         refreshDestinationPreview();
+        tvDashWorkers.setText("Workers: 0/" + settingsStore.getWorkers());
 
         if (DownloadService.isRunning && DownloadService.lastState != null) {
             toggleTabs.check(R.id.btnTabDashboard);
@@ -96,6 +107,15 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
             toggleTabs.check(R.id.btnTabBrowse);
             switchTab(true);
         }
+
+        handleIncomingIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIncomingIntent(intent);
     }
 
     @Override
@@ -103,12 +123,32 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         super.onResume();
         DownloadService.setUiCallback(this);
         updateBatteryButtonVisibility();
+        btnClearTemp.setEnabled(!DownloadService.isRunning);
     }
 
     @Override
     protected void onPause() {
         super.onPause();
         DownloadService.setUiCallback(null);
+    }
+
+    private void handleIncomingIntent(Intent intent) {
+        if (intent == null) return;
+        if (Intent.ACTION_SEND.equals(intent.getAction()) && "text/plain".equals(intent.getType())) {
+            String shared = intent.getStringExtra(Intent.EXTRA_TEXT);
+            if (shared != null) {
+                Matcher m = URL_EXTRACT_PATTERN.matcher(shared);
+                if (m.find()) {
+                    String extractedUrl = m.group(0);
+                    toggleTabs.check(R.id.btnTabBrowse);
+                    switchTab(true);
+                    etUrl.setText(extractedUrl);
+                    etSubfolder.setText("");
+                    autoSuggestSubfolderFromUrl(extractedUrl);
+                    inspectRemoteZip();
+                }
+            }
+        }
     }
 
     private void registerFolderPicker() {
@@ -183,10 +223,12 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
     private void bindViews() {
         etUrl = findViewById(R.id.etUrl);
         etSubfolder = findViewById(R.id.etSubfolder);
+        etSearch = findViewById(R.id.etSearch);
         btnPaste = findViewById(R.id.btnPaste);
         btnClearUrl = findViewById(R.id.btnClearUrl);
         btnPickFolder = findViewById(R.id.btnPickFolder);
         btnInspect = findViewById(R.id.btnInspect);
+        btnSettings = findViewById(R.id.btnSettings);
         btnBattery = findViewById(R.id.btnBattery);
 
         btnResumePrev = findViewById(R.id.btnResumePrev);
@@ -196,6 +238,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         btnPauseResume = findViewById(R.id.btnPauseResume);
         btnUpdateLink = findViewById(R.id.btnUpdateLink);
         btnStop = findViewById(R.id.btnStop);
+        btnClearTemp = findViewById(R.id.btnClearTemp);
 
         tvBasePath = findViewById(R.id.tvBasePath);
         tvFullDestPreview = findViewById(R.id.tvFullDestPreview);
@@ -232,6 +275,8 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
             switchTab(checkedId == R.id.btnTabBrowse);
         });
 
+        btnSettings.setOnClickListener(v -> showSettingsDialog());
+
         btnPaste.setOnClickListener(v -> {
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm != null && cm.hasPrimaryClip()) {
@@ -262,6 +307,15 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
             @Override public void afterTextChanged(Editable s) {
                 refreshDestinationPreview();
+            }
+        });
+
+        etSearch.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) {
+                searchQuery = s.toString().trim().toLowerCase(Locale.ROOT);
+                applyFilter();
             }
         });
 
@@ -308,7 +362,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
             updateSelectedSummary();
         });
 
-        btnStartDownload.setOnClickListener(v -> startDownload());
+        btnStartDownload.setOnClickListener(v -> checkStorageAndStartDownload());
 
         btnPauseResume.setOnClickListener(v -> {
             Intent i = new Intent(this, DownloadService.class).setAction(DownloadService.ACTION_TOGGLE_PAUSE);
@@ -321,6 +375,128 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
             Intent i = new Intent(this, DownloadService.class).setAction(DownloadService.ACTION_STOP);
             startService(i);
         });
+
+        btnClearTemp.setOnClickListener(v -> promptClearTempChunks());
+    }
+
+    private void showSettingsDialog() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        int pad = dpToPx(20);
+        root.setPadding(pad, dpToPx(12), pad, dpToPx(4));
+
+        TextView tvW = new TextView(this);
+        tvW.setText("Parallel Workers (1–12):");
+        tvW.setTextSize(14f);
+        root.addView(tvW);
+
+        NumberPicker picker = new NumberPicker(this);
+        picker.setMinValue(1);
+        picker.setMaxValue(12);
+        picker.setValue(settingsStore.getWorkers());
+        picker.setWrapSelectorWheel(false);
+        root.addView(picker);
+
+        TextView tvC = new TextView(this);
+        tvC.setText("Chunk Size (new downloads):");
+        tvC.setTextSize(14f);
+        tvC.setPadding(0, dpToPx(10), 0, dpToPx(4));
+        root.addView(tvC);
+
+        RadioGroup rg = new RadioGroup(this);
+        int[] sizes = {16, 32, 64, 128};
+        int currentMb = settingsStore.getChunkSizeMb();
+        for (int mb : sizes) {
+            RadioButton rb = new RadioButton(this);
+            rb.setId(View.generateViewId());
+            rb.setTag(mb);
+            rb.setText(mb == 64 ? "64 MB (Default)" : mb + " MB");
+            rg.addView(rb);
+            if (mb == currentMb) {
+                rg.check(rb.getId());
+            }
+        }
+        root.addView(rg);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Engine Settings")
+                .setView(root)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Save", (d, w) -> {
+                    int chosenWorkers = picker.getValue();
+                    int chosenMb = 64;
+                    int checkedId = rg.getCheckedRadioButtonId();
+                    View checkedView = rg.findViewById(checkedId);
+                    if (checkedView != null && checkedView.getTag() instanceof Integer) {
+                        chosenMb = (Integer) checkedView.getTag();
+                    }
+                    settingsStore.saveWorkers(chosenWorkers);
+                    settingsStore.saveChunkSizeMb(chosenMb);
+                    if (!DownloadService.isRunning) {
+                        tvDashWorkers.setText("Workers: 0/" + chosenWorkers);
+                    }
+                    Toast.makeText(this,
+                            "Saved: " + chosenWorkers + " workers • " + chosenMb + " MB chunks",
+                            Toast.LENGTH_SHORT).show();
+                })
+                .show();
+    }
+
+    private void promptClearTempChunks() {
+        if (DownloadService.isRunning) {
+            Toast.makeText(this, "Stop active download before clearing temp chunks", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String subFolder = etSubfolder.getText().toString().trim();
+        File destDir = settingsStore.resolveOutputDir(subFolder);
+        File tempRoot = new File(destDir, "Temporary Downloads");
+        if (!tempRoot.exists() || !tempRoot.isDirectory()) {
+            Toast.makeText(this, "No temporary chunks found in output folder", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        long tempBytes = calculateDirSize(tempRoot);
+        if (tempBytes <= 0) {
+            deleteRecursive(tempRoot);
+            Toast.makeText(this, "Empty temp folder cleaned", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Clear Temporary Chunks?")
+                .setMessage(String.format(Locale.US,
+                        "Delete %s of incomplete .part/.tmp chunks in:\n%s\n\nCompleted files will NOT be touched.",
+                        EntryAdapter.formatBytes(tempBytes), tempRoot.getAbsolutePath()))
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Delete Chunks", (d, w) -> {
+                    deleteRecursive(tempRoot);
+                    if (currentIndex != null) {
+                        SettingsStore.scanLocalStatus(destDir, currentIndex.entries, settingsStore.getChunkSizeBytes());
+                        adapter.notifyDataSetChanged();
+                    }
+                    Toast.makeText(this, "Reclaimed " + EntryAdapter.formatBytes(tempBytes), Toast.LENGTH_SHORT).show();
+                })
+                .show();
+    }
+
+    private static long calculateDirSize(File dir) {
+        if (dir == null || !dir.exists()) return 0;
+        if (dir.isFile()) return dir.length();
+        long sum = 0;
+        File[] children = dir.listFiles();
+        if (children != null) {
+            for (File c : children) sum += calculateDirSize(c);
+        }
+        return sum;
+    }
+
+    private static void deleteRecursive(File file) {
+        if (file == null || !file.exists()) return;
+        if (file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children != null) {
+                for (File c : children) deleteRecursive(c);
+            }
+        }
+        file.delete();
     }
 
     private void switchTab(boolean showBrowse) {
@@ -405,6 +581,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                     throw new Exception("New URL points to a different ZIP archive!");
                 }
                 runOnUiThread(() -> {
+                    expiredPromptShown = false;
                     etUrl.setText(newUrl);
                     settingsStore.saveLastUrl(newUrl);
                     DownloadService.updateActiveUrl(newUrl);
@@ -466,6 +643,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         settingsStore.saveLastUrl(url);
         settingsStore.saveLastFolder(subFolder);
         File destDir = settingsStore.resolveOutputDir(subFolder);
+        long defaultChunkSize = settingsStore.getChunkSizeBytes();
 
         pbInspect.setVisibility(View.VISIBLE);
         btnInspect.setEnabled(false);
@@ -475,7 +653,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
             try {
                 RemoteZipReader reader = new RemoteZipReader();
                 RemoteZipReader.ArchiveIndex index = reader.readIndex(url);
-                SettingsStore.scanLocalStatus(destDir, index.entries);
+                SettingsStore.scanLocalStatus(destDir, index.entries, defaultChunkSize);
                 Set<String> prevIds = settingsStore.getPreviousSelection(index.fingerprint);
 
                 runOnUiThread(() -> {
@@ -510,9 +688,15 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         if (currentIndex == null) return;
         List<ZipEntryInfo> filtered = new ArrayList<>();
         for (ZipEntryInfo e : currentIndex.entries) {
-            if ("all".equals(currentFilter)) filtered.add(e);
-            else if ("supported".equals(currentFilter) && e.isSupported()) filtered.add(e);
-            else if (currentFilter.equals(e.getCategory())) filtered.add(e);
+            boolean matchesCat = "all".equals(currentFilter)
+                    || ("supported".equals(currentFilter) && e.isSupported())
+                    || currentFilter.equals(e.getCategory());
+            if (!matchesCat) continue;
+
+            if (!searchQuery.isEmpty() && !e.filename.toLowerCase(Locale.ROOT).contains(searchQuery)) {
+                continue;
+            }
+            filtered.add(e);
         }
         adapter.setItems(filtered);
     }
@@ -532,28 +716,83 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         btnStartDownload.setEnabled(count > 0 && !DownloadService.isRunning);
     }
 
-    private void startDownload() {
+    private void checkStorageAndStartDownload() {
         if (currentIndex == null) return;
         String url = etUrl.getText().toString().trim();
         String subFolder = etSubfolder.getText().toString().trim();
         File destDir = settingsStore.resolveOutputDir(subFolder);
+        long defaultChunkSize = settingsStore.getChunkSizeBytes();
 
         List<ZipEntryInfo> selected = new ArrayList<>();
+        long remainingOutputBytes = 0;
+        long peakTempBytes = 0;
+
         for (ZipEntryInfo e : currentIndex.entries) {
-            if (e.selected) selected.add(e);
+            if (e.selected) {
+                selected.add(e);
+                File target = new File(destDir, e.baseName);
+                if (!SettingsStore.isValidFile(target, e)) {
+                    remainingOutputBytes += e.fileSize;
+                    long payloadSize = (e.compressType == 8) ? e.compressSize : e.fileSize;
+                    long alreadySaved = SettingsStore.getSavedChunkBytes(e, destDir, defaultChunkSize);
+                    long remTemp = Math.max(0L, payloadSize - alreadySaved);
+                    if (remTemp > peakTempBytes) {
+                        peakTempBytes = remTemp;
+                    }
+                }
+            }
         }
         if (selected.isEmpty()) return;
 
+        long requiredBytes = remainingOutputBytes + peakTempBytes + (64L * 1024 * 1024);
+        long availableBytes = getAvailableStorageBytes(destDir);
+
+        if (availableBytes > 0 && availableBytes < requiredBytes) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Low Storage Space")
+                    .setMessage(String.format(Locale.US,
+                            "Estimated space needed: %s\nAvailable space: %s\n\nStorage may run out during file assembly.",
+                            EntryAdapter.formatBytes(requiredBytes),
+                            EntryAdapter.formatBytes(availableBytes)))
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Download Anyway", (d, w) -> launchDownload(url, subFolder, destDir, selected))
+                    .show();
+        } else {
+            launchDownload(url, subFolder, destDir, selected);
+        }
+    }
+
+    private long getAvailableStorageBytes(File targetDir) {
+        try {
+            File probe = targetDir;
+            while (probe != null && !probe.exists()) {
+                probe = probe.getParentFile();
+            }
+            if (probe == null) {
+                probe = Environment.getExternalStorageDirectory();
+            }
+            StatFs stat = new StatFs(probe.getAbsolutePath());
+            return stat.getAvailableBytes();
+        } catch (Exception e) {
+            return -1L;
+        }
+    }
+
+    private void launchDownload(String url, String subFolder, File destDir, List<ZipEntryInfo> selected) {
+        expiredPromptShown = false;
         settingsStore.saveSelection(url, subFolder, currentIndex.fingerprint, selected);
 
         DownloadService.pendingUrl = url;
         DownloadService.pendingDestDir = destDir;
         DownloadService.pendingEntries = selected;
+        DownloadService.pendingWorkers = settingsStore.getWorkers();
+        DownloadService.pendingChunkSizeBytes = settingsStore.getChunkSizeBytes();
 
         tvDashDest.setText("Saving to: " + destDir.getAbsolutePath());
         toggleTabs.check(R.id.btnTabDashboard);
         switchTab(false);
         btnStartDownload.setEnabled(false);
+        btnClearTemp.setEnabled(false);
 
         Intent intent = new Intent(this, DownloadService.class).setAction(DownloadService.ACTION_START);
         ContextCompat.startForegroundService(this, intent);
@@ -570,7 +809,8 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
 
             tvDashSpeed.setText(String.format(Locale.US,
                     "%.2f MB/s • %s", s.speedBytesPerSec / 1_000_000.0, s.status));
-            tvDashWorkers.setText(String.format(Locale.US, "Workers: %d/6", s.activeWorkers));
+            int maxW = s.configuredWorkers > 0 ? s.configuredWorkers : settingsStore.getWorkers();
+            tvDashWorkers.setText(String.format(Locale.US, "Workers: %d/%d", s.activeWorkers, maxW));
             tvDashFile.setText(String.format(Locale.US, "[%d/%d] %s",
                     s.currentIndex, s.totalFiles, s.currentFilename));
             pbFile.setProgress(filePct);
@@ -591,6 +831,12 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                 tvDashDest.setText("Saving to: " + DownloadService.pendingDestDir.getAbsolutePath());
             }
             btnPauseResume.setText(s.paused ? "Resume" : "Pause");
+            btnClearTemp.setEnabled(false);
+
+            if (s.expiredLink && !expiredPromptShown) {
+                expiredPromptShown = true;
+                showUpdateLinkDialog();
+            }
         });
     }
 
@@ -599,7 +845,8 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         runOnUiThread(() -> {
             Toast.makeText(this, "All " + totalVerified + " file(s) CRC32 verified!", Toast.LENGTH_LONG).show();
             tvDashSpeed.setText("COMPLETED ✓ (" + totalVerified + " file(s) verified)");
-            tvDashWorkers.setText("Workers: 0/6");
+            tvDashWorkers.setText("Workers: 0/" + settingsStore.getWorkers());
+            btnClearTemp.setEnabled(true);
             updateSelectedSummary();
         });
     }
@@ -609,7 +856,8 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         runOnUiThread(() -> {
             Toast.makeText(this, "Error: " + message, Toast.LENGTH_LONG).show();
             tvDashSpeed.setText("Error: " + message);
-            tvDashWorkers.setText("Tap Update Link if URL expired");
+            tvDashWorkers.setText("Tap Update Expired Link if URL expired");
+            btnClearTemp.setEnabled(true);
             updateSelectedSummary();
         });
     }
@@ -619,7 +867,8 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         runOnUiThread(() -> {
             Toast.makeText(this, "Stopped. Completed chunks kept for resume.", Toast.LENGTH_SHORT).show();
             tvDashSpeed.setText("Stopped (chunks saved for resume)");
-            tvDashWorkers.setText("Workers: 0/6");
+            tvDashWorkers.setText("Workers: 0/" + settingsStore.getWorkers());
+            btnClearTemp.setEnabled(true);
             updateSelectedSummary();
         });
     }
