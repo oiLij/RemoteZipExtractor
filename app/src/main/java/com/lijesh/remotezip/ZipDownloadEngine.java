@@ -58,6 +58,7 @@ public class ZipDownloadEngine {
 
     public interface Listener {
         void onProgress(ProgressState state);
+        default void onFileVerified(ZipEntryInfo info) {}
         void onComplete(int totalVerified);
         void onError(String message);
         void onCancelled();
@@ -374,6 +375,7 @@ public class ZipDownloadEngine {
                 verifiedCount++;
                 verifiedBytes += info.fileSize;
                 lastFinished = info.baseName;
+                listener.onFileVerified(info);
             }
 
             listener.onComplete(verifiedCount);
