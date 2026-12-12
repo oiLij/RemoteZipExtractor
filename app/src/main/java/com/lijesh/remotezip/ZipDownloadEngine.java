@@ -494,4 +494,3 @@ public class ZipDownloadEngine {
         file.delete();
     }
 }
-EOF

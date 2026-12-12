@@ -154,4 +154,3 @@ public class SettingsStore {
         }
     }
 }
-EOF
