@@ -26,6 +26,8 @@ public class SettingsStore {
     private static final String KEY_LAST_FOLDER = "last_folder";
     private static final String KEY_PREV_SELECTION = "previous_selection";
     private static final String KEY_PREV_FINGERPRINT = "previous_archive_fingerprint";
+    private static final String KEY_WORKERS = "workers";
+    private static final String KEY_CHUNK_SIZE_MB = "chunk_size_mb";
     private static final Pattern CHUNK_PATTERN = Pattern.compile("(\\d{12})\\.(part|tmp)");
 
     private final SharedPreferences prefs;
@@ -51,6 +53,31 @@ public class SettingsStore {
         if (dir != null) {
             prefs.edit().putString(KEY_BASE_DIR, dir.getAbsolutePath()).apply();
         }
+    }
+
+    public int getWorkers() {
+        int w = prefs.getInt(KEY_WORKERS, ZipDownloadEngine.DEFAULT_WORKERS);
+        return Math.max(1, Math.min(12, w));
+    }
+
+    public void saveWorkers(int workers) {
+        int clamped = Math.max(1, Math.min(12, workers));
+        prefs.edit().putInt(KEY_WORKERS, clamped).apply();
+    }
+
+    public int getChunkSizeMb() {
+        int mb = prefs.getInt(KEY_CHUNK_SIZE_MB, 64);
+        if (mb == 16 || mb == 32 || mb == 64 || mb == 128) return mb;
+        return 64;
+    }
+
+    public void saveChunkSizeMb(int mb) {
+        int valid = (mb == 16 || mb == 32 || mb == 64 || mb == 128) ? mb : 64;
+        prefs.edit().putInt(KEY_CHUNK_SIZE_MB, valid).apply();
+    }
+
+    public long getChunkSizeBytes() {
+        return getChunkSizeMb() * 1024L * 1024L;
     }
 
     public String getLastUrl() {
@@ -135,7 +162,65 @@ public class SettingsStore {
         }
     }
 
-    public static void scanLocalStatus(File destDir, List<ZipEntryInfo> entries) {
+    public static long detectEffectiveChunkSize(File tempDir, long payloadSize, long defaultChunkSize) {
+        if (tempDir != null && tempDir.isDirectory()) {
+            File[] files = tempDir.listFiles();
+            if (files != null) {
+                for (File f : files) {
+                    if (!f.isFile()) continue;
+                    Matcher m = CHUNK_PATTERN.matcher(f.getName());
+                    if (m.matches() && "part".equals(m.group(2))) {
+                        long offset = Long.parseLong(m.group(1));
+                        long len = f.length();
+                        if (len > 0 && offset + len < payloadSize) {
+                            return len;
+                        }
+                    }
+                }
+            }
+        }
+        return defaultChunkSize;
+    }
+
+    public static long getSavedChunkBytes(ZipEntryInfo item, File destDir, long defaultChunkSize) {
+        long payloadSize = (item.compressType == 8) ? item.compressSize : item.fileSize;
+        File tempDir = item.getTempDir(destDir);
+        long chunkSize = detectEffectiveChunkSize(tempDir, payloadSize, defaultChunkSize);
+        long savedBytes = 0;
+        if (tempDir.isDirectory()) {
+            File[] files = tempDir.listFiles();
+            if (files != null) {
+                Map<Long, File[]> byOffset = new HashMap<>();
+                for (File f : files) {
+                    if (!f.isFile()) continue;
+                    Matcher m = CHUNK_PATTERN.matcher(f.getName());
+                    if (m.matches()) {
+                        long offset = Long.parseLong(m.group(1));
+                        if (offset >= 0 && offset < payloadSize) {
+                            File[] pair = byOffset.computeIfAbsent(offset, k -> new File[2]);
+                            if ("part".equals(m.group(2))) pair[0] = f;
+                            else pair[1] = f;
+                        }
+                    }
+                }
+                for (Map.Entry<Long, File[]> e : byOffset.entrySet()) {
+                    long expected = Math.min(chunkSize, payloadSize - e.getKey());
+                    File part = e.getValue()[0];
+                    File tmp = e.getValue()[1];
+                    if (part != null && part.length() == expected) {
+                        savedBytes += expected;
+                    } else if (tmp != null) {
+                        savedBytes += Math.min(tmp.length(), expected);
+                    } else if (part != null) {
+                        savedBytes += Math.min(part.length(), expected);
+                    }
+                }
+            }
+        }
+        return savedBytes;
+    }
+
+    public static void scanLocalStatus(File destDir, List<ZipEntryInfo> entries, long defaultChunkSize) {
         for (ZipEntryInfo item : entries) {
             File target = new File(destDir, item.baseName);
             if (isValidFile(target, item)) {
@@ -143,38 +228,7 @@ public class SettingsStore {
                 continue;
             }
             long payloadSize = (item.compressType == 8) ? item.compressSize : item.fileSize;
-            File tempDir = item.getTempDir(destDir);
-            long savedBytes = 0;
-            if (tempDir.isDirectory()) {
-                File[] files = tempDir.listFiles();
-                if (files != null) {
-                    Map<Long, File[]> byOffset = new HashMap<>();
-                    for (File f : files) {
-                        if (!f.isFile()) continue;
-                        Matcher m = CHUNK_PATTERN.matcher(f.getName());
-                        if (m.matches()) {
-                            long offset = Long.parseLong(m.group(1));
-                            if (offset >= 0 && offset < payloadSize) {
-                                File[] pair = byOffset.computeIfAbsent(offset, k -> new File[2]);
-                                if ("part".equals(m.group(2))) pair[0] = f;
-                                else pair[1] = f;
-                            }
-                        }
-                    }
-                    for (Map.Entry<Long, File[]> e : byOffset.entrySet()) {
-                        long expected = Math.min(ZipDownloadEngine.PART_SIZE, payloadSize - e.getKey());
-                        File part = e.getValue()[0];
-                        File tmp = e.getValue()[1];
-                        if (part != null && part.length() == expected) {
-                            savedBytes += expected;
-                        } else if (tmp != null) {
-                            savedBytes += Math.min(tmp.length(), expected);
-                        } else if (part != null) {
-                            savedBytes += Math.min(part.length(), expected);
-                        }
-                    }
-                }
-            }
+            long savedBytes = getSavedChunkBytes(item, destDir, defaultChunkSize);
             if (savedBytes > 0) {
                 int pct = (int) Math.min(100, (savedBytes * 100L) / Math.max(1L, payloadSize));
                 item.localStatus = String.format(Locale.US, "PARTIAL (~%d%%)", pct);
