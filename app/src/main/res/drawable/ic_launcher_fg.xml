@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Folder back & tab -->
+    <path android:pathData="M26,33 L43,33 L47,38 L82,38 Q84,38 84,40 L84,76 Q84,80 80,80 L28,80 Q24,80 24,76 L24,35 Q24,33 26,33 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="24"
+                android:startY="33"
+                android:endX="84"
+                android:endY="80"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#2563EB" />
+                <item android:offset="1.0" android:color="#5B21B6" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Left unzipped folder flap -->
+    <path android:pathData="M24,41 L42,41 L54,58 L54,80 L28,80 Q24,80 24,76 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="24"
+                android:startY="41"
+                android:endX="54"
+                android:endY="80"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#3B82F6" />
+                <item android:offset="1.0" android:color="#6D28D9" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Right unzipped folder flap -->
+    <path android:pathData="M84,41 L66,41 L54,58 L54,80 L80,80 Q84,80 84,76 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="66"
+                android:startY="41"
+                android:endX="84"
+                android:endY="80"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#6366F1" />
+                <item android:offset="1.0" android:color="#7C3AED" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Zipper track & teeth -->
+    <path
+        android:fillColor="#00E5FF"
+        android:pathData="M52.5,62 h3 v18 h-3 z M43,43 h3 v2.2 h-3 z M45.5,47 h3 v2.2 h-3 z M48,51 h3 v2.2 h-3 z M50.5,55 h3 v2.2 h-3 z M62,43 h3 v2.2 h-3 z M59.5,47 h3 v2.2 h-3 z M57,51 h3 v2.2 h-3 z M54.5,55 h3 v2.2 h-3 z" />
+
+    <!-- Zipper pull slider -->
+    <path
+        android:fillColor="#B2EBF2"
+        android:pathData="M51.5,58 h5 v6 h-5 z M52.2,64 h3.6 l0.6,5.5 h-4.8 z" />
+
+    <!-- Cloud -->
+    <path
+        android:fillColor="#E0F7FA"
+        android:strokeColor="#00E5FF"
+        android:strokeWidth="1.4"
+        android:pathData="M44,37 C40.5,37 38,34.5 38,31.5 C38,28.8 40,26.5 42.6,26.1 C43.8,22.6 47.1,20 51,20 C55.4,20 59.1,23.2 59.8,27.4 C62.7,27.7 65,30.1 65,33 C65,35.2 63.2,37 61,37 Z" />
+
+    <!-- Download arrow -->
+    <path
+        android:fillColor="#00E5FF"
+        android:pathData="M51.5,31 L56.5,31 L56.5,43 L60.5,43 L54,50.5 L47.5,43 L51.5,43 Z" />
+</vector>
