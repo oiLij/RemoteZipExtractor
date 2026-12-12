@@ -5,10 +5,12 @@ import android.content.SharedPreferences;
 import android.os.Environment;
 
 import org.json.JSONArray;
+import org.json.JSONObject;
 
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -28,7 +30,35 @@ public class SettingsStore {
     private static final String KEY_PREV_FINGERPRINT = "previous_archive_fingerprint";
     private static final String KEY_WORKERS = "workers";
     private static final String KEY_CHUNK_SIZE_MB = "chunk_size_mb";
+    private static final String KEY_RECENT_COMPLETED = "recent_completed_files";
+    private static final String KEY_PARTIAL_FILE = "latest_partial_file";
     private static final Pattern CHUNK_PATTERN = Pattern.compile("(\\d{12})\\.(part|tmp)");
+
+    public static class RecentItem {
+        public final String name;
+        public final long size;
+        public final String folder;
+
+        public RecentItem(String name, long size, String folder) {
+            this.name = name;
+            this.size = size;
+            this.folder = folder;
+        }
+    }
+
+    public static class PartialItem {
+        public final String name;
+        public final long savedBytes;
+        public final long totalBytes;
+        public final String folder;
+
+        public PartialItem(String name, long savedBytes, long totalBytes, String folder) {
+            this.name = name;
+            this.savedBytes = savedBytes;
+            this.totalBytes = totalBytes;
+            this.folder = folder;
+        }
+    }
 
     private final SharedPreferences prefs;
 
@@ -139,6 +169,92 @@ public class SettingsStore {
                 .putString(KEY_PREV_FINGERPRINT, fingerprint)
                 .putString(KEY_PREV_SELECTION, arr.toString())
                 .apply();
+    }
+
+    public void addRecentCompleted(String name, long size, String folder) {
+        if (name == null || name.trim().isEmpty()) return;
+        List<RecentItem> list = getRecentCompleted();
+        List<RecentItem> updated = new ArrayList<>();
+        updated.add(new RecentItem(name.trim(), size, folder != null ? folder : ""));
+        for (RecentItem item : list) {
+            if (!item.name.equalsIgnoreCase(name.trim())) {
+                updated.add(item);
+            }
+            if (updated.size() >= 4) break;
+        }
+        JSONArray arr = new JSONArray();
+        for (RecentItem item : updated) {
+            try {
+                JSONObject obj = new JSONObject();
+                obj.put("name", item.name);
+                obj.put("size", item.size);
+                obj.put("folder", item.folder);
+                arr.put(obj);
+            } catch (Exception ignored) {
+            }
+        }
+        prefs.edit().putString(KEY_RECENT_COMPLETED, arr.toString()).apply();
+
+        PartialItem p = getPartialFile();
+        if (p != null && p.name.equalsIgnoreCase(name.trim())) {
+            clearPartialFile();
+        }
+    }
+
+    public List<RecentItem> getRecentCompleted() {
+        List<RecentItem> list = new ArrayList<>();
+        String raw = prefs.getString(KEY_RECENT_COMPLETED, "[]");
+        try {
+            JSONArray arr = new JSONArray(raw);
+            for (int i = 0; i < arr.length() && list.size() < 4; i++) {
+                JSONObject obj = arr.getJSONObject(i);
+                String name = obj.optString("name", "");
+                if (!name.isEmpty()) {
+                    list.add(new RecentItem(
+                            name,
+                            obj.optLong("size", 0L),
+                            obj.optString("folder", "")
+                    ));
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return list;
+    }
+
+    public void savePartialFile(String name, long savedBytes, long totalBytes, String folder) {
+        if (name == null || name.trim().isEmpty() || savedBytes <= 0 || savedBytes >= totalBytes) {
+            return;
+        }
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("name", name.trim());
+            obj.put("saved", savedBytes);
+            obj.put("total", totalBytes);
+            obj.put("folder", folder != null ? folder : "");
+            prefs.edit().putString(KEY_PARTIAL_FILE, obj.toString()).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    public PartialItem getPartialFile() {
+        String raw = prefs.getString(KEY_PARTIAL_FILE, "");
+        if (raw == null || raw.isEmpty()) return null;
+        try {
+            JSONObject obj = new JSONObject(raw);
+            String name = obj.optString("name", "");
+            long saved = obj.optLong("saved", 0L);
+            long total = obj.optLong("total", 0L);
+            if (!name.isEmpty() && saved > 0 && saved < total) {
+                return new PartialItem(name, saved, total, obj.optString("folder", ""));
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    public void clearPartialFile() {
+        prefs.edit().remove(KEY_PARTIAL_FILE).apply();
     }
 
     public static long crc32File(File file) throws IOException {
