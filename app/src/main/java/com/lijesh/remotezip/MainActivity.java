@@ -17,6 +17,7 @@ import android.os.StatFs;
 import android.provider.DocumentsContract;
 import android.provider.Settings;
 import android.text.Editable;
+import android.text.InputType;
 import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
@@ -32,7 +33,6 @@ import android.widget.Toast;
 
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
-import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
@@ -46,6 +46,9 @@ import com.google.android.material.button.MaterialButton;
 import com.google.android.material.button.MaterialButtonToggleGroup;
 import com.google.android.material.card.MaterialCardView;
 import com.google.android.material.chip.ChipGroup;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import com.google.android.material.textfield.TextInputEditText;
+import com.google.android.material.textfield.TextInputLayout;
 
 import java.io.File;
 import java.net.URLDecoder;
@@ -220,6 +223,12 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                     layoutBottomBar.getPaddingTop(),
                     layoutBottomBar.getPaddingRight(),
                     bars.bottom + dpToPx(10)
+            );
+            viewDashboardTab.setPadding(
+                    viewDashboardTab.getPaddingLeft(),
+                    viewDashboardTab.getPaddingTop(),
+                    viewDashboardTab.getPaddingRight(),
+                    bars.bottom + dpToPx(16)
             );
             return WindowInsetsCompat.CONSUMED;
         });
@@ -399,7 +408,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
     private void showSettingsDialog() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        int pad = dpToPx(20);
+        int pad = dpToPx(22);
         root.setPadding(pad, dpToPx(14), pad, dpToPx(6));
 
         TextView tvW = new TextView(this);
@@ -479,7 +488,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         }
         root.addView(rg);
 
-        new AlertDialog.Builder(this)
+        new MaterialAlertDialogBuilder(this)
                 .setTitle("Engine Settings")
                 .setView(root)
                 .setNegativeButton("Cancel", null)
@@ -589,7 +598,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
             Toast.makeText(this, "Empty temp folder cleaned", Toast.LENGTH_SHORT).show();
             return;
         }
-        new AlertDialog.Builder(this)
+        new MaterialAlertDialogBuilder(this)
                 .setTitle("Clear Temporary Chunks?")
                 .setMessage(String.format(Locale.US,
                         "Delete %s of incomplete .part/.tmp chunks in:\n%s\n\nCompleted files will NOT be touched.",
@@ -669,16 +678,29 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
     private void showUpdateLinkDialog() {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        int pad = dpToPx(18);
-        box.setPadding(pad, dpToPx(10), pad, 0);
+        int pad = dpToPx(20);
+        box.setPadding(pad, dpToPx(12), pad, dpToPx(4));
 
-        EditText input = new EditText(this);
-        input.setHint("Paste new ZIP URL for the same archive");
+        TextInputLayout til = new TextInputLayout(this);
+        til.setBoxBackgroundMode(TextInputLayout.BOX_BACKGROUND_OUTLINE);
+        til.setBoxCornerRadii(dpToPx(12), dpToPx(12), dpToPx(12), dpToPx(12));
+        til.setHint("New ZIP URL");
+        til.setEndIconMode(TextInputLayout.END_ICON_CLEAR_TEXT);
+
+        TextInputEditText input = new TextInputEditText(til.getContext());
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         input.setSingleLine(true);
-        box.addView(input);
+        til.addView(input);
+        box.addView(til);
 
-        Button pasteBtn = new Button(this);
+        MaterialButton pasteBtn = new MaterialButton(
+                this, null, com.google.android.material.R.attr.materialButtonTonalStyle);
         pasteBtn.setText("Paste from Clipboard");
+        pasteBtn.setAllCaps(false);
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        btnLp.topMargin = dpToPx(10);
+        pasteBtn.setLayoutParams(btnLp);
         pasteBtn.setOnClickListener(v -> {
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm != null && cm.hasPrimaryClip() && cm.getPrimaryClip().getItemCount() > 0) {
@@ -688,13 +710,13 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         });
         box.addView(pasteBtn);
 
-        new AlertDialog.Builder(this)
+        new MaterialAlertDialogBuilder(this)
                 .setTitle("Update Expired Link")
                 .setMessage("Paste a fresh link for this same ZIP. Saved chunks will resume automatically.")
                 .setView(box)
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Verify & Resume", (d, w) -> {
-                    String newUrl = input.getText().toString().trim();
+                    String newUrl = input.getText() != null ? input.getText().toString().trim() : "";
                     if (!newUrl.startsWith("http://") && !newUrl.startsWith("https://")) {
                         Toast.makeText(this, "Invalid URL", Toast.LENGTH_SHORT).show();
                         return;
@@ -814,9 +836,17 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                         refreshHistoryCards();
                     }
 
-                    tvArchiveInfo.setText(String.format(Locale.US,
-                            "ZIP Size: %s • %d file(s) found",
-                            EntryAdapter.formatBytes(index.archiveSize), index.entries.size()));
+                    boolean singleNestedZip = index.entries.size() == 1
+                            && index.entries.get(0).baseName.toLowerCase(Locale.ROOT).endsWith(".zip");
+                    if (singleNestedZip) {
+                        tvArchiveInfo.setText(String.format(Locale.US,
+                                "ZIP Size: %s • 1 nested .zip inside (packed inside another ZIP)",
+                                EntryAdapter.formatBytes(index.archiveSize)));
+                    } else {
+                        tvArchiveInfo.setText(String.format(Locale.US,
+                                "ZIP Size: %s • %d file(s) found",
+                                EntryAdapter.formatBytes(index.archiveSize), index.entries.size()));
+                    }
 
                     btnResumePrev.setVisibility(prevIds.isEmpty() ? View.GONE : View.VISIBLE);
                     findViewById(R.id.cardSelection).setVisibility(View.VISIBLE);
@@ -886,10 +916,13 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                 if (!SettingsStore.isValidFile(target, e)) {
                     remainingOutputBytes += e.fileSize;
                     long payloadSize = (e.compressType == 8) ? e.compressSize : e.fileSize;
+                    long effectiveChunk = SettingsStore.detectEffectiveChunkSize(
+                            e.getTempDir(destDir), payloadSize, defaultChunkSize);
                     long alreadySaved = SettingsStore.getSavedChunkBytes(e, destDir, defaultChunkSize);
                     long remTemp = Math.max(0L, payloadSize - alreadySaved);
-                    if (remTemp > peakTempBytes) {
-                        peakTempBytes = remTemp;
+                    long singleChunkOverhead = Math.min(remTemp, effectiveChunk);
+                    if (singleChunkOverhead > peakTempBytes) {
+                        peakTempBytes = singleChunkOverhead;
                     }
                 }
             }
@@ -900,7 +933,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         long availableBytes = getAvailableStorageBytes(destDir);
 
         if (availableBytes > 0 && availableBytes < requiredBytes) {
-            new AlertDialog.Builder(this)
+            new MaterialAlertDialogBuilder(this)
                     .setTitle("Low Storage Space")
                     .setMessage(String.format(Locale.US,
                             "Estimated space needed: %s\nAvailable space: %s\n\nStorage may run out during file assembly.",
