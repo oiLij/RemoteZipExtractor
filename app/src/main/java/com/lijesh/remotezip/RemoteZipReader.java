@@ -1,13 +1,13 @@
 package com.lijesh.remotezip;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
@@ -19,19 +19,18 @@ import okhttp3.Request;
 import okhttp3.Response;
 
 public class RemoteZipReader {
-    public static final int RETRIES = 8;
     private static final Pattern CONTENT_RANGE_PATTERN =
             Pattern.compile("bytes (\\d+)-(\\d+)/(\\d+|\\*)");
 
     public static class ArchiveIndex {
         public final long archiveSize;
-        public final String fingerprint;
         public final List<ZipEntryInfo> entries;
+        public final String fingerprint;
 
-        public ArchiveIndex(long archiveSize, String fingerprint, List<ZipEntryInfo> entries) {
+        public ArchiveIndex(long archiveSize, List<ZipEntryInfo> entries, String fingerprint) {
             this.archiveSize = archiveSize;
-            this.fingerprint = fingerprint;
             this.entries = entries;
+            this.fingerprint = fingerprint;
         }
     }
 
@@ -40,7 +39,7 @@ public class RemoteZipReader {
     public RemoteZipReader() {
         this.client = new OkHttpClient.Builder()
                 .connectTimeout(20, TimeUnit.SECONDS)
-                .readTimeout(120, TimeUnit.SECONDS)
+                .readTimeout(60, TimeUnit.SECONDS)
                 .followRedirects(true)
                 .followSslRedirects(true)
                 .build();
@@ -50,198 +49,223 @@ public class RemoteZipReader {
         return client;
     }
 
-    /** 1-byte probe: verifies HTTP 206, ZIP magic byte 'P', and returns total archive size. */
-    public long probeArchiveSize(String url) throws IOException {
+    public ArchiveIndex readIndex(String url) throws IOException {
+        long archiveSize = probeArchiveSize(url);
+        if (archiveSize < 22) {
+            throw new IOException("File is too small to be a valid ZIP archive (" + archiveSize + " bytes)");
+        }
+
+        long tailLen = Math.min(archiveSize, 131072L);
+        long tailStart = archiveSize - tailLen;
+        byte[] tail = fetchRange(url, tailStart, archiveSize - 1);
+
+        int eocdPos = -1;
+        for (int i = tail.length - 22; i >= 0; i--) {
+            if (getU32LE(tail, i) == 0x06054b50L) {
+                eocdPos = i;
+                break;
+            }
+        }
+        if (eocdPos < 0) {
+            throw new IOException("ZIP End of Central Directory (EOCD) not found");
+        }
+
+        long cdRecords = getU16LE(tail, eocdPos + 10);
+        long cdSize = getU32LE(tail, eocdPos + 12);
+        long cdOffset = getU32LE(tail, eocdPos + 16);
+
+        boolean needsZip64 = (cdRecords == 0xFFFFL || cdSize == 0xFFFFFFFFL || cdOffset == 0xFFFFFFFFL);
+        int locPos = eocdPos - 20;
+        if (locPos >= 0 && getU32LE(tail, locPos) == 0x07064b50L) {
+            long z64EocdOffset = getU64LE(tail, locPos + 8);
+            byte[] z64;
+            if (z64EocdOffset >= tailStart && (z64EocdOffset - tailStart + 56) <= tail.length) {
+                int rel = (int) (z64EocdOffset - tailStart);
+                z64 = new byte[56];
+                System.arraycopy(tail, rel, z64, 0, 56);
+            } else {
+                z64 = fetchRange(url, z64EocdOffset, z64EocdOffset + 55);
+            }
+            if (getU32LE(z64, 0) != 0x06064b50L) {
+                throw new IOException("Invalid ZIP64 EOCD signature");
+            }
+            cdRecords = getU64LE(z64, 32);
+            cdSize = getU64LE(z64, 40);
+            cdOffset = getU64LE(z64, 48);
+        } else if (needsZip64) {
+            throw new IOException("ZIP64 archive missing ZIP64 EOCD locator");
+        }
+
+        if (cdSize <= 0 || cdOffset < 0 || cdOffset + cdSize > archiveSize) {
+            throw new IOException("Invalid Central Directory bounds");
+        }
+
+        byte[] cd = fetchRange(url, cdOffset, cdOffset + cdSize - 1);
+        List<ZipEntryInfo> entries = new ArrayList<>();
+        int pos = 0;
+
+        while (pos + 46 <= cd.length) {
+            long sig = getU32LE(cd, pos);
+            if (sig != 0x02014b50L) {
+                break;
+            }
+
+            int flags = getU16LE(cd, pos + 8);
+            int compressType = getU16LE(cd, pos + 10);
+            long crc = getU32LE(cd, pos + 16);
+            long compressSize = getU32LE(cd, pos + 20);
+            long fileSize = getU32LE(cd, pos + 24);
+            int nameLen = getU16LE(cd, pos + 28);
+            int extraLen = getU16LE(cd, pos + 30);
+            int commentLen = getU16LE(cd, pos + 32);
+            long localHeaderOffset = getU32LE(cd, pos + 42);
+
+            int nextPos = pos + 46 + nameLen + extraLen + commentLen;
+            if (nextPos > cd.length) {
+                break;
+            }
+
+            boolean isUtf8 = (flags & 0x0800) != 0;
+            String filename = new String(
+                    cd, pos + 46, nameLen,
+                    isUtf8 ? StandardCharsets.UTF_8 : StandardCharsets.ISO_8859_1
+            );
+
+            if (extraLen > 0 && (fileSize == 0xFFFFFFFFL || compressSize == 0xFFFFFFFFL || localHeaderOffset == 0xFFFFFFFFL)) {
+                int ep = pos + 46 + nameLen;
+                int extraEnd = ep + extraLen;
+                while (ep + 4 <= extraEnd) {
+                    int headerId = getU16LE(cd, ep);
+                    int dataSize = getU16LE(cd, ep + 2);
+                    int dataPos = ep + 4;
+                    if (dataPos + dataSize > extraEnd) break;
+
+                    if (headerId == 0x0001) {
+                        int cursor = dataPos;
+                        if (fileSize == 0xFFFFFFFFL && cursor + 8 <= dataPos + dataSize) {
+                            fileSize = getU64LE(cd, cursor);
+                            cursor += 8;
+                        }
+                        if (compressSize == 0xFFFFFFFFL && cursor + 8 <= dataPos + dataSize) {
+                            compressSize = getU64LE(cd, cursor);
+                            cursor += 8;
+                        }
+                        if (localHeaderOffset == 0xFFFFFFFFL && cursor + 8 <= dataPos + dataSize) {
+                            localHeaderOffset = getU64LE(cd, cursor);
+                        }
+                        break;
+                    }
+                    ep = dataPos + dataSize;
+                }
+            }
+
+            if (!filename.endsWith("/") && !filename.endsWith("\\")) {
+                entries.add(new ZipEntryInfo(
+                        filename, compressType, crc, compressSize, fileSize, localHeaderOffset
+                ));
+            }
+            pos = nextPos;
+        }
+
+        String fingerprint = computeFingerprint(archiveSize, entries);
+        return new ArchiveIndex(archiveSize, entries, fingerprint);
+    }
+
+    public long resolveDataStart(String url, ZipEntryInfo info) throws IOException {
+        byte[] lh = fetchRange(url, info.localHeaderOffset, info.localHeaderOffset + 29);
+        if (getU32LE(lh, 0) != 0x04034b50L) {
+            throw new IOException("Invalid Local File Header signature for " + info.baseName);
+        }
+        int nameLen = getU16LE(lh, 26);
+        int extraLen = getU16LE(lh, 28);
+        return info.localHeaderOffset + 30L + nameLen + extraLen;
+    }
+
+    private long probeArchiveSize(String url) throws IOException {
         Request req = new Request.Builder()
                 .url(url)
                 .header("Range", "bytes=0-0")
                 .header("Accept-Encoding", "identity")
                 .build();
         try (Response resp = client.newCall(req).execute()) {
-            if (resp.code() != 206) {
-                throw new IOException("URL does not support byte ranges (HTTP " + resp.code() + ")");
-            }
-            String cr = resp.header("Content-Range", "").trim();
-            Matcher m = CONTENT_RANGE_PATTERN.matcher(cr);
-            if (!m.matches() || !"0".equals(m.group(1)) || !"0".equals(m.group(2)) || "*".equals(m.group(3))) {
-                throw new IOException("Invalid Content-Range: " + cr);
-            }
-            byte[] first = resp.body() != null ? resp.body().bytes() : new byte[0];
-            if (first.length < 1 || first[0] != 'P') {
-                throw new IOException("Not a valid ZIP file (expired link or HTML page).");
-            }
-            return Long.parseLong(m.group(3));
-        }
-    }
-
-    /** Fetches exact byte range with 8 retries + exponential backoff (matches Python request_range). */
-    public byte[] requestRange(String url, long start, long end) throws IOException {
-        long expected = end - start + 1;
-        IOException lastError = null;
-        for (int attempt = 0; attempt < RETRIES; attempt++) {
-            try {
-                Request req = new Request.Builder()
-                        .url(url)
-                        .header("Range", "bytes=" + start + "-" + end)
-                        .header("Accept-Encoding", "identity")
-                        .build();
-                try (Response resp = client.newCall(req).execute()) {
-                    if (resp.code() != 206) {
-                        throw new IOException("HTTP " + resp.code() + ", expected 206");
-                    }
-                    String cr = resp.header("Content-Range", "").trim();
-                    Matcher m = CONTENT_RANGE_PATTERN.matcher(cr);
-                    if (!m.matches() || Long.parseLong(m.group(1)) != start || Long.parseLong(m.group(2)) != end) {
-                        throw new IOException("Unexpected Content-Range: " + cr);
-                    }
-                    byte[] data = resp.body() != null ? resp.body().bytes() : new byte[0];
-                    if (data.length != expected) {
-                        throw new IOException("Short range: " + data.length + " / " + expected);
-                    }
-                    return data;
+            int code = resp.code();
+            if (code == 206) {
+                String cr = resp.header("Content-Range", "").trim();
+                Matcher m = CONTENT_RANGE_PATTERN.matcher(cr);
+                if (m.matches() && !"*".equals(m.group(3))) {
+                    return Long.parseLong(m.group(3));
                 }
-            } catch (IOException e) {
-                lastError = e;
-                if (attempt + 1 < RETRIES) {
-                    try {
-                        Thread.sleep(Math.min((1L << attempt) * 1000L, 12000L));
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        throw new IOException("Interrupted", ie);
-                    }
+                throw new IOException("Server returned 206 without total size in Content-Range: " + cr);
+            }
+            if (code == 200) {
+                throw new IOException("Server does not support HTTP Range requests (returned 200)");
+            }
+            throw new IOException("HTTP " + code + " probing archive");
+        }
+    }
+
+    private byte[] fetchRange(String url, long start, long end) throws IOException {
+        int expected = (int) (end - start + 1);
+        Request req = new Request.Builder()
+                .url(url)
+                .header("Range", "bytes=" + start + "-" + end)
+                .header("Accept-Encoding", "identity")
+                .build();
+        try (Response resp = client.newCall(req).execute()) {
+            int code = resp.code();
+            if (code != 206) {
+                throw new IOException("HTTP " + code + " reading range " + start + "-" + end);
+            }
+            if (resp.body() == null) {
+                throw new IOException("Empty response body");
+            }
+            try (InputStream in = resp.body().byteStream();
+                 ByteArrayOutputStream out = new ByteArrayOutputStream(expected)) {
+                byte[] buf = new byte[16384];
+                int read;
+                while ((read = in.read(buf)) != -1) {
+                    out.write(buf, 0, read);
                 }
-            }
-        }
-        throw new IOException("Range " + start + "-" + end + " failed: " + lastError);
-    }
-
-    /** Reads ZIP / ZIP64 Central Directory remotely and computes the archive SHA-256 fingerprint. */
-    public ArchiveIndex readIndex(String url) throws IOException {
-        long archiveSize = probeArchiveSize(url);
-        long tailLen = Math.min(archiveSize, 65557L);
-        long tailStart = archiveSize - tailLen;
-        byte[] tail = requestRange(url, tailStart, archiveSize - 1);
-
-        ByteBuffer tb = ByteBuffer.wrap(tail).order(ByteOrder.LITTLE_ENDIAN);
-        int eocdPos = -1;
-        for (int i = tail.length - 22; i >= 0; i--) {
-            if (tb.getInt(i) == 0x06054b50) {
-                eocdPos = i;
-                break;
-            }
-        }
-        if (eocdPos < 0) {
-            throw new IOException("ZIP End of Central Directory not found.");
-        }
-
-        long cdSize = tb.getInt(eocdPos + 12) & 0xFFFFFFFFL;
-        long cdOffset = tb.getInt(eocdPos + 16) & 0xFFFFFFFFL;
-
-        // Handle ZIP64 archives (>4 GB)
-        int locatorPos = eocdPos - 20;
-        if (locatorPos >= 0 && tb.getInt(locatorPos) == 0x07064b50) {
-            long zip64EocdOffset = tb.getLong(locatorPos + 8);
-            byte[] z64Bytes = requestRange(url, zip64EocdOffset, zip64EocdOffset + 55);
-            ByteBuffer z64 = ByteBuffer.wrap(z64Bytes).order(ByteOrder.LITTLE_ENDIAN);
-            if (z64.getInt(0) != 0x06064b50) {
-                throw new IOException("Invalid ZIP64 EOCD signature.");
-            }
-            cdSize = z64.getLong(40);
-            cdOffset = z64.getLong(48);
-        }
-
-        byte[] cdBytes = requestRange(url, cdOffset, cdOffset + cdSize - 1);
-        List<ZipEntryInfo> entries = parseCentralDirectory(cdBytes);
-        Collections.sort(entries, Comparator.comparing(e -> e.filename.toLowerCase(Locale.ROOT)));
-
-        String fingerprint = computeArchiveFingerprint(archiveSize, entries);
-        return new ArchiveIndex(archiveSize, fingerprint, entries);
-    }
-
-    /** Resolves exact payload start byte by reading the 30-byte local header (PK\x03\x04). */
-    public long resolveDataStart(String url, ZipEntryInfo info) throws IOException {
-        byte[] hdr = requestRange(url, info.headerOffset, info.headerOffset + 29);
-        ByteBuffer bb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN);
-        if (bb.getInt(0) != 0x04034b50) {
-            throw new IOException("Invalid local ZIP header for " + info.baseName);
-        }
-        int nameLen = bb.getShort(26) & 0xFFFF;
-        int extraLen = bb.getShort(28) & 0xFFFF;
-        return info.headerOffset + 30L + nameLen + extraLen;
-    }
-
-    private List<ZipEntryInfo> parseCentralDirectory(byte[] cd) {
-        List<ZipEntryInfo> list = new ArrayList<>();
-        ByteBuffer bb = ByteBuffer.wrap(cd).order(ByteOrder.LITTLE_ENDIAN);
-        int pos = 0;
-        while (pos + 46 <= cd.length) {
-            if (bb.getInt(pos) != 0x02014b50) break;
-            int compressType = bb.getShort(pos + 10) & 0xFFFF;
-            long crc = bb.getInt(pos + 16) & 0xFFFFFFFFL;
-            long compSize = bb.getInt(pos + 20) & 0xFFFFFFFFL;
-            long uncompSize = bb.getInt(pos + 24) & 0xFFFFFFFFL;
-            int nameLen = bb.getShort(pos + 28) & 0xFFFF;
-            int extraLen = bb.getShort(pos + 30) & 0xFFFF;
-            int commentLen = bb.getShort(pos + 32) & 0xFFFF;
-            long headerOffset = bb.getInt(pos + 42) & 0xFFFFFFFFL;
-
-            String filename = new String(cd, pos + 46, nameLen, StandardCharsets.UTF_8);
-
-            // Parse ZIP64 extra field (0x0001) if any 32-bit field is 0xFFFFFFFF
-            int extraStart = pos + 46 + nameLen;
-            int extraEnd = extraStart + extraLen;
-            int ep = extraStart;
-            while (ep + 4 <= extraEnd) {
-                int headerId = bb.getShort(ep) & 0xFFFF;
-                int dataSize = bb.getShort(ep + 2) & 0xFFFF;
-                ep += 4;
-                if (headerId == 0x0001 && ep + dataSize <= extraEnd) {
-                    int zPos = ep;
-                    if (uncompSize == 0xFFFFFFFFL && zPos + 8 <= ep + dataSize) {
-                        uncompSize = bb.getLong(zPos);
-                        zPos += 8;
-                    }
-                    if (compSize == 0xFFFFFFFFL && zPos + 8 <= ep + dataSize) {
-                        compSize = bb.getLong(zPos);
-                        zPos += 8;
-                    }
-                    if (headerOffset == 0xFFFFFFFFL && zPos + 8 <= ep + dataSize) {
-                        headerOffset = bb.getLong(zPos);
-                    }
+                byte[] result = out.toByteArray();
+                if (result.length < expected) {
+                    throw new IOException("Short read: got " + result.length + " of " + expected + " bytes");
                 }
-                ep += dataSize;
+                return result;
             }
-
-            if (!filename.isEmpty() && !filename.endsWith("/")) {
-                list.add(new ZipEntryInfo(filename, uncompSize, compSize, crc, compressType, headerOffset));
-            }
-            pos += 46 + nameLen + extraLen + commentLen;
         }
-        return list;
     }
 
-    private static String computeArchiveFingerprint(long archiveSize, List<ZipEntryInfo> entries) {
+    private static String computeFingerprint(long archiveSize, List<ZipEntryInfo> entries) {
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
-            md.update(Long.toString(archiveSize).getBytes(StandardCharsets.US_ASCII));
-            List<ZipEntryInfo> sorted = new ArrayList<>(entries);
-            Collections.sort(sorted, (a, b) -> {
-                int cmp = a.filename.toLowerCase(Locale.ROOT).compareTo(b.filename.toLowerCase(Locale.ROOT));
-                return cmp != 0 ? cmp : Long.compare(a.headerOffset, b.headerOffset);
-            });
-            for (ZipEntryInfo item : sorted) {
-                String row = item.filename + "\0" + item.fileSize + "\0" + item.crc + "\0"
-                        + item.compressType + "\0" + item.headerOffset + "\n";
-                md.update(row.getBytes(StandardCharsets.UTF_8));
+            md.update(Long.toString(archiveSize).getBytes(StandardCharsets.UTF_8));
+            for (ZipEntryInfo e : entries) {
+                String line = "|" + e.entryKey + "|" + e.fileSize + "|" + e.compressSize + "|" + e.compressType;
+                md.update(line.getBytes(StandardCharsets.UTF_8));
             }
-            byte[] hash = md.digest();
-            StringBuilder sb = new StringBuilder(64);
-            for (byte b : hash) {
-                sb.append(String.format(Locale.US, "%02x", b & 0xff));
+            byte[] digest = md.digest();
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                sb.append(String.format(Locale.US, "%02x", b));
             }
             return sb.toString();
         } catch (Exception e) {
-            throw new RuntimeException(e);
+            return archiveSize + "_" + entries.size();
         }
+    }
+
+    private static int getU16LE(byte[] buf, int offset) {
+        return (buf[offset] & 0xFF) | ((buf[offset + 1] & 0xFF) << 8);
+    }
+
+    private static long getU32LE(byte[] buf, int offset) {
+        return (buf[offset] & 0xFFL)
+                | ((buf[offset + 1] & 0xFFL) << 8)
+                | ((buf[offset + 2] & 0xFFL) << 16)
+                | ((buf[offset + 3] & 0xFFL) << 24);
+    }
+
+    private static long getU64LE(byte[] buf, int offset) {
+        return ByteBuffer.wrap(buf, offset, 8).order(ByteOrder.LITTLE_ENDIAN).getLong();
     }
 }
