@@ -32,6 +32,7 @@ public class SettingsStore {
     private static final String KEY_CHUNK_SIZE_MB = "chunk_size_mb";
     private static final String KEY_RECENT_COMPLETED = "recent_completed_files";
     private static final String KEY_PARTIAL_FILE = "latest_partial_file";
+    private static final String KEY_SAVED_SESSIONS = "saved_zip_sessions";
     private static final Pattern CHUNK_PATTERN = Pattern.compile("(\\d{12})\\.(part|tmp)");
 
     public static class RecentItem {
@@ -57,6 +58,27 @@ public class SettingsStore {
             this.savedBytes = savedBytes;
             this.totalBytes = totalBytes;
             this.folder = folder;
+        }
+    }
+
+    public static class SavedSession {
+        public final String title;
+        public final String url;
+        public final String baseDir;
+        public final String subFolder;
+        public final long archiveSize;
+        public final int fileCount;
+        public final String fingerprint;
+
+        public SavedSession(String title, String url, String baseDir, String subFolder,
+                            long archiveSize, int fileCount, String fingerprint) {
+            this.title = title;
+            this.url = url;
+            this.baseDir = baseDir;
+            this.subFolder = subFolder;
+            this.archiveSize = archiveSize;
+            this.fileCount = fileCount;
+            this.fingerprint = fingerprint;
         }
     }
 
@@ -142,6 +164,12 @@ public class SettingsStore {
         return prefs.getString(KEY_PREV_FINGERPRINT, "");
     }
 
+    public void saveCurrentFingerprint(String fingerprint) {
+        if (fingerprint != null && !fingerprint.isEmpty()) {
+            prefs.edit().putString(KEY_PREV_FINGERPRINT, fingerprint).apply();
+        }
+    }
+
     public Set<String> getPreviousSelection(String currentFingerprint) {
         Set<String> result = new HashSet<>();
         if (currentFingerprint == null || !currentFingerprint.equals(getPreviousFingerprint())) {
@@ -169,6 +197,76 @@ public class SettingsStore {
                 .putString(KEY_PREV_FINGERPRINT, fingerprint)
                 .putString(KEY_PREV_SELECTION, arr.toString())
                 .apply();
+    }
+
+    public void addSavedSession(String title, String url, String baseDir, String subFolder,
+                                long archiveSize, int fileCount, String fingerprint) {
+        if (url == null || url.trim().isEmpty()) return;
+        String cleanTitle = (title != null && !title.trim().isEmpty()) ? title.trim() : "Remote ZIP";
+        List<SavedSession> existing = getSavedSessions();
+        List<SavedSession> updated = new ArrayList<>();
+        updated.add(new SavedSession(
+                cleanTitle,
+                url.trim(),
+                baseDir != null ? baseDir : getBaseDir().getAbsolutePath(),
+                sanitizeFolderName(subFolder),
+                archiveSize,
+                fileCount,
+                fingerprint != null ? fingerprint : ""
+        ));
+        for (SavedSession s : existing) {
+            boolean sameFp = fingerprint != null && !fingerprint.isEmpty() && fingerprint.equals(s.fingerprint);
+            boolean sameUrl = url.trim().equals(s.url);
+            if (!sameFp && !sameUrl) {
+                updated.add(s);
+            }
+            if (updated.size() >= 5) break;
+        }
+        JSONArray arr = new JSONArray();
+        for (SavedSession s : updated) {
+            try {
+                JSONObject obj = new JSONObject();
+                obj.put("title", s.title);
+                obj.put("url", s.url);
+                obj.put("baseDir", s.baseDir);
+                obj.put("subFolder", s.subFolder);
+                obj.put("archiveSize", s.archiveSize);
+                obj.put("fileCount", s.fileCount);
+                obj.put("fingerprint", s.fingerprint);
+                arr.put(obj);
+            } catch (Exception ignored) {
+            }
+        }
+        prefs.edit().putString(KEY_SAVED_SESSIONS, arr.toString()).apply();
+    }
+
+    public List<SavedSession> getSavedSessions() {
+        List<SavedSession> list = new ArrayList<>();
+        String raw = prefs.getString(KEY_SAVED_SESSIONS, "[]");
+        try {
+            JSONArray arr = new JSONArray(raw);
+            for (int i = 0; i < arr.length() && list.size() < 5; i++) {
+                JSONObject obj = arr.getJSONObject(i);
+                String url = obj.optString("url", "");
+                if (!url.isEmpty()) {
+                    list.add(new SavedSession(
+                            obj.optString("title", "Remote ZIP"),
+                            url,
+                            obj.optString("baseDir", getBaseDir().getAbsolutePath()),
+                            obj.optString("subFolder", ""),
+                            obj.optLong("archiveSize", 0L),
+                            obj.optInt("fileCount", 0),
+                            obj.optString("fingerprint", "")
+                    ));
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return list;
+    }
+
+    public void clearSavedSessions() {
+        prefs.edit().remove(KEY_SAVED_SESSIONS).apply();
     }
 
     public void addRecentCompleted(String name, long size, String folder) {
