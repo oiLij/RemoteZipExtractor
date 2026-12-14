@@ -64,8 +64,8 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
     private static final Pattern URL_EXTRACT_PATTERN = Pattern.compile("https?://\\S+");
 
     private EditText etUrl, etSubfolder, etSearch;
-    private Button btnPaste, btnClearUrl, btnPickFolder, btnInspect, btnSettings, btnBattery;
-    private Button btnResumePrev, btnSelectAll, btnStartDownload;
+    private Button btnPaste, btnClearUrl, btnHistory, btnPickFolder, btnInspect, btnSettings, btnBattery;
+    private Button btnResumePrev, btnSelectUnfinished, btnSelectAll, btnStartDownload;
     private Button btnPauseResume, btnUpdateLink, btnStop, btnClearTemp;
     private TextView tvBasePath, tvFullDestPreview, tvArchiveInfo, tvSelectedSummary;
     private TextView tvDashSpeed, tvDashWorkers, tvDashFile, tvDashFileStats, tvDashSeasonStats, tvDashDest;
@@ -110,16 +110,21 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         tvDashWorkers.setText("Workers: 0/" + settingsStore.getWorkers());
         refreshHistoryCards();
 
+        boolean handledShare = handleIncomingIntent(getIntent());
+
         if (DownloadService.isRunning && DownloadService.lastState != null) {
             toggleTabs.check(R.id.btnTabDashboard);
             switchTab(false);
             onProgress(DownloadService.lastState);
-        } else {
+        } else if (!handledShare) {
             toggleTabs.check(R.id.btnTabBrowse);
             switchTab(true);
+            boolean hasStoragePerm = Build.VERSION.SDK_INT < Build.VERSION_CODES.R
+                    || Environment.isExternalStorageManager();
+            if (!savedUrl.isEmpty() && hasStoragePerm) {
+                etUrl.post(this::inspectRemoteZip);
+            }
         }
-
-        handleIncomingIntent(getIntent());
     }
 
     @Override
@@ -144,8 +149,8 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         DownloadService.setUiCallback(null);
     }
 
-    private void handleIncomingIntent(Intent intent) {
-        if (intent == null) return;
+    private boolean handleIncomingIntent(Intent intent) {
+        if (intent == null) return false;
         if (Intent.ACTION_SEND.equals(intent.getAction()) && "text/plain".equals(intent.getType())) {
             String shared = intent.getStringExtra(Intent.EXTRA_TEXT);
             if (shared != null) {
@@ -158,9 +163,11 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                     etSubfolder.setText("");
                     autoSuggestSubfolderFromUrl(extractedUrl);
                     inspectRemoteZip();
+                    return true;
                 }
             }
         }
+        return false;
     }
 
     private void registerFolderPicker() {
@@ -244,12 +251,14 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         etSearch = findViewById(R.id.etSearch);
         btnPaste = findViewById(R.id.btnPaste);
         btnClearUrl = findViewById(R.id.btnClearUrl);
+        btnHistory = findViewById(R.id.btnHistory);
         btnPickFolder = findViewById(R.id.btnPickFolder);
         btnInspect = findViewById(R.id.btnInspect);
         btnSettings = findViewById(R.id.btnSettings);
         btnBattery = findViewById(R.id.btnBattery);
 
         btnResumePrev = findViewById(R.id.btnResumePrev);
+        btnSelectUnfinished = findViewById(R.id.btnSelectUnfinished);
         btnSelectAll = findViewById(R.id.btnSelectAll);
         btnStartDownload = findViewById(R.id.btnStartDownload);
 
@@ -302,6 +311,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         });
 
         btnSettings.setOnClickListener(v -> showSettingsDialog());
+        btnHistory.setOnClickListener(v -> showSavedSessionsDialog());
 
         btnPaste.setOnClickListener(v -> {
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
@@ -368,7 +378,17 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         btnResumePrev.setOnClickListener(v -> {
             if (currentIndex == null || previousSelectionIds == null) return;
             for (ZipEntryInfo e : currentIndex.entries) {
-                e.selected = previousSelectionIds.contains(e.entryKey);
+                e.selected = previousSelectionIds.contains(e.entryKey)
+                        && !e.localStatus.startsWith("COMPLETED");
+            }
+            adapter.notifyDataSetChanged();
+            updateSelectedSummary();
+        });
+
+        btnSelectUnfinished.setOnClickListener(v -> {
+            List<ZipEntryInfo> visible = adapter.getDisplayed();
+            for (ZipEntryInfo e : visible) {
+                e.selected = !e.localStatus.startsWith("COMPLETED");
             }
             adapter.notifyDataSetChanged();
             updateSelectedSummary();
@@ -395,7 +415,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
             startService(i);
         });
 
-        btnUpdateLink.setOnClickListener(v -> showUpdateLinkDialog());
+        btnUpdateLink.setOnClickListener(v -> showUpdateLinkDialog(false));
 
         btnStop.setOnClickListener(v -> {
             Intent i = new Intent(this, DownloadService.class).setAction(DownloadService.ACTION_STOP);
@@ -403,6 +423,42 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         });
 
         btnClearTemp.setOnClickListener(v -> promptClearTempChunks());
+    }
+
+    private void showSavedSessionsDialog() {
+        List<SettingsStore.SavedSession> sessions = settingsStore.getSavedSessions();
+        if (sessions.isEmpty()) {
+            Toast.makeText(this, "No recent ZIP archives saved yet", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String[] labels = new String[sessions.size()];
+        for (int i = 0; i < sessions.size(); i++) {
+            SettingsStore.SavedSession s = sessions.get(i);
+            String folderTag = s.subFolder.isEmpty() ? "Root Folder" : s.subFolder;
+            labels[i] = String.format(Locale.US, "%s (%s • %d files)",
+                    folderTag, EntryAdapter.formatBytes(s.archiveSize), s.fileCount);
+        }
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("Recent ZIP Archives")
+                .setItems(labels, (d, which) -> {
+                    SettingsStore.SavedSession chosen = sessions.get(which);
+                    if (!chosen.baseDir.isEmpty()) {
+                        settingsStore.saveBaseDir(new File(chosen.baseDir));
+                    }
+                    etSubfolder.setText(chosen.subFolder);
+                    etUrl.setText(chosen.url);
+                    if (!chosen.fingerprint.isEmpty()) {
+                        settingsStore.saveCurrentFingerprint(chosen.fingerprint);
+                    }
+                    refreshDestinationPreview();
+                    inspectRemoteZip();
+                })
+                .setNeutralButton("Clear History", (d, w) -> {
+                    settingsStore.clearSavedSessions();
+                    Toast.makeText(this, "Recent ZIP history cleared", Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("Close", null)
+                .show();
     }
 
     private void showSettingsDialog() {
@@ -675,7 +731,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         }
     }
 
-    private void showUpdateLinkDialog() {
+    private void showUpdateLinkDialog(boolean autoInspectAfter) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         int pad = dpToPx(20);
@@ -721,13 +777,17 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                         Toast.makeText(this, "Invalid URL", Toast.LENGTH_SHORT).show();
                         return;
                     }
-                    verifyAndApplyNewUrl(newUrl);
+                    verifyAndApplyNewUrl(newUrl, autoInspectAfter);
                 })
                 .show();
     }
 
-    private void verifyAndApplyNewUrl(String newUrl) {
-        tvDashSpeed.setText("Verifying new link...");
+    private void verifyAndApplyNewUrl(String newUrl, boolean autoInspectAfter) {
+        if (autoInspectAfter) {
+            tvArchiveInfo.setText("Verifying new link...");
+        } else {
+            tvDashSpeed.setText("Verifying new link...");
+        }
         new Thread(() -> {
             try {
                 RemoteZipReader reader = new RemoteZipReader();
@@ -741,17 +801,23 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                     etUrl.setText(newUrl);
                     settingsStore.saveLastUrl(newUrl);
                     DownloadService.updateActiveUrl(newUrl);
-                    if (!DownloadService.isRunning && DownloadService.pendingDestDir != null
+                    if (autoInspectAfter) {
+                        inspectRemoteZip();
+                    } else if (!DownloadService.isRunning && DownloadService.pendingDestDir != null
                             && !DownloadService.pendingEntries.isEmpty()) {
                         Intent intent = new Intent(this, DownloadService.class)
                                 .setAction(DownloadService.ACTION_START);
                         ContextCompat.startForegroundService(this, intent);
                     }
-                    Toast.makeText(this, "Link updated! Resuming chunks...", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, "Link updated!", Toast.LENGTH_SHORT).show();
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> {
-                    tvDashSpeed.setText("Link update failed: " + e.getMessage());
+                    if (autoInspectAfter) {
+                        tvArchiveInfo.setText("Link update failed: " + e.getMessage());
+                    } else {
+                        tvDashSpeed.setText("Link update failed: " + e.getMessage());
+                    }
                     Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show();
                 });
             }
@@ -803,7 +869,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
 
         pbInspect.setVisibility(View.VISIBLE);
         btnInspect.setEnabled(false);
-        tvArchiveInfo.setText("Probing ZIP and reading Central Directory...");
+        tvArchiveInfo.setText("Loading archive index and scanning folder...");
 
         new Thread(() -> {
             try {
@@ -814,14 +880,34 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
 
                 ZipEntryInfo latestPartialOnDisk = null;
                 long latestPartialSaved = 0;
+                boolean anyCompletedOrPartial = false;
                 for (ZipEntryInfo item : index.entries) {
-                    if (item.localStatus.startsWith("PARTIAL")) {
+                    if (item.localStatus.startsWith("COMPLETED")) {
+                        anyCompletedOrPartial = true;
+                    } else if (item.localStatus.startsWith("PARTIAL")) {
+                        anyCompletedOrPartial = true;
                         latestPartialOnDisk = item;
                         latestPartialSaved = SettingsStore.getSavedChunkBytes(item, destDir, defaultChunkSize);
+                    }
+                    if (!prevIds.isEmpty()) {
+                        item.selected = prevIds.contains(item.entryKey)
+                                && !item.localStatus.startsWith("COMPLETED");
                     }
                 }
                 final ZipEntryInfo diskPartial = latestPartialOnDisk;
                 final long diskSaved = latestPartialSaved;
+                final boolean showUnfinishedBtn = anyCompletedOrPartial;
+
+                String sessionLabel = !subFolder.isEmpty() ? subFolder : destDir.getName();
+                settingsStore.addSavedSession(
+                        sessionLabel,
+                        url,
+                        settingsStore.getBaseDir().getAbsolutePath(),
+                        subFolder,
+                        index.archiveSize,
+                        index.entries.size(),
+                        index.fingerprint
+                );
 
                 runOnUiThread(() -> {
                     pbInspect.setVisibility(View.GONE);
@@ -849,6 +935,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                     }
 
                     btnResumePrev.setVisibility(prevIds.isEmpty() ? View.GONE : View.VISIBLE);
+                    btnSelectUnfinished.setVisibility(showUnfinishedBtn ? View.VISIBLE : View.GONE);
                     findViewById(R.id.cardSelection).setVisibility(View.VISIBLE);
                     if (toggleTabs.getCheckedButtonId() == R.id.btnTabBrowse) {
                         layoutBottomBar.setVisibility(View.VISIBLE);
@@ -860,7 +947,13 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                 runOnUiThread(() -> {
                     pbInspect.setVisibility(View.GONE);
                     btnInspect.setEnabled(true);
-                    tvArchiveInfo.setText("Error: " + e.getMessage());
+                    String errMsg = e.getMessage() != null ? e.getMessage() : "Failed to read ZIP";
+                    tvArchiveInfo.setText("Error: " + errMsg);
+                    if ((errMsg.contains("HTTP 401") || errMsg.contains("HTTP 403") || errMsg.contains("HTTP 410"))
+                            && !expiredPromptShown) {
+                        expiredPromptShown = true;
+                        showUpdateLinkDialog(true);
+                    }
                 });
             }
         }).start();
@@ -1021,7 +1114,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
 
             if (s.expiredLink && !expiredPromptShown) {
                 expiredPromptShown = true;
-                showUpdateLinkDialog();
+                showUpdateLinkDialog(false);
             }
         });
     }
