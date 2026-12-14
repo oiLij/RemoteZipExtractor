@@ -116,10 +116,10 @@
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/btnClearUrl"
                         style="@style/Widget.Material3.Button.TextButton"
-                        android:layout_width="40dp"
+                        android:layout_width="36dp"
                         android:layout_height="wrap_content"
                         android:minWidth="0dp"
-                        android:paddingHorizontal="6dp"
+                        android:paddingHorizontal="4dp"
                         android:text="✕" />
 
                     <com.google.android.material.button.MaterialButton
@@ -127,7 +127,17 @@
                         style="@style/Widget.Material3.Button.TonalButton"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:paddingHorizontal="12dp"
                         android:text="Paste" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnHistory"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="6dp"
+                        android:paddingHorizontal="12dp"
+                        android:text="Recent" />
                 </LinearLayout>
 
                 <!-- Folder Picker Row -->
@@ -288,28 +298,43 @@
                 </com.google.android.material.chip.ChipGroup>
             </HorizontalScrollView>
 
-            <LinearLayout
+            <HorizontalScrollView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:orientation="horizontal"
-                android:paddingVertical="2dp">
+                android:scrollbars="none">
 
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnResumePrev"
-                    style="@style/Widget.Material3.Button.TonalButton"
+                <LinearLayout
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginEnd="8dp"
-                    android:text="Resume Previous"
-                    android:visibility="gone" />
+                    android:orientation="horizontal"
+                    android:paddingVertical="2dp">
 
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnSelectAll"
-                    style="@style/Widget.Material3.Button.OutlinedButton"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="Toggle All" />
-            </LinearLayout>
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnResumePrev"
+                        style="@style/Widget.Material3.Button.TonalButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="8dp"
+                        android:text="Resume Previous"
+                        android:visibility="gone" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnSelectUnfinished"
+                        style="@style/Widget.Material3.Button.TonalButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="8dp"
+                        android:text="Unfinished"
+                        android:visibility="gone" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnSelectAll"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Toggle All" />
+                </LinearLayout>
+            </HorizontalScrollView>
 
             <androidx.recyclerview.widget.RecyclerView
                 android:id="@+id/rvEntries"
@@ -357,6 +382,7 @@
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1"
+        android:clipToPadding="false"
         android:paddingHorizontal="16dp"
         android:visibility="gone">
 
@@ -364,7 +390,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="vertical"
-            android:paddingBottom="32dp">
+            android:paddingBottom="24dp">
 
             <!-- Speed & Workers Card -->
             <com.google.android.material.card.MaterialCardView
@@ -497,7 +523,7 @@
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 
-            <!-- Separate Partial / Incomplete File Card (shown first when last file was not fully downloaded) -->
+            <!-- Separate Partial / Incomplete File Card -->
             <com.google.android.material.card.MaterialCardView
                 android:id="@+id/cardPartialFile"
                 android:layout_width="match_parent"
@@ -551,7 +577,7 @@
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 
-            <!-- Recently Completed Files Card (separated by 18dp gap when partial card is visible) -->
+            <!-- Recently Completed Files Card -->
             <com.google.android.material.card.MaterialCardView
                 android:id="@+id/cardRecentFiles"
                 android:layout_width="match_parent"
