@@ -750,7 +750,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         box.addView(til);
 
         MaterialButton pasteBtn = new MaterialButton(
-                this, null, com.google.android.material.R.attr.materialButtonTonalStyle);
+                this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
         pasteBtn.setText("Paste from Clipboard");
         pasteBtn.setAllCaps(false);
         LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
