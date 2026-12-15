@@ -27,6 +27,7 @@ import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.PopupMenu;
 import android.widget.ProgressBar;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
@@ -57,12 +58,17 @@ import com.google.android.material.textfield.TextInputLayout;
 import java.io.File;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -85,6 +91,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
     private RecyclerView rvEntries;
 
     private SettingsStore settingsStore;
+    private MultiSessionStore multiSessionStore;
     private EntryAdapter adapter;
     private RemoteZipReader.ArchiveIndex currentIndex;
     private Set<String> previousSelectionIds;
@@ -92,6 +99,34 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
     private String searchQuery = "";
     private int currentSortMode = ZipEntryInfo.SORT_EPISODE;
     private boolean expiredPromptShown = false;
+
+    // Multi-Mode & Split Recent State
+    private boolean isMultiMode = false;
+    private String activeMultiSessionId = null;
+    private String activeMultiSessionName = "";
+    private final List<MultiSessionStore.LinkEntry> activeMultiLinks = new ArrayList<>();
+    private final Map<ZipEntryInfo, String> entrySourceUrlMap = new IdentityHashMap<>();
+    private final ArrayDeque<MultiDownloadBatch> multiDownloadQueue = new ArrayDeque<>();
+    private MultiSessionStore.WelcomeDialogController welcomeDialogController;
+
+    // Programmatically injected Mode Toggle, Link Health Card, & Inline Multi Recent Card
+    private MaterialButtonToggleGroup toggleExtractMode;
+    private int btnModeSingleId;
+    private int btnModeMultiId;
+    private MaterialCardView cardMultiLinks;
+    private LinearLayout layoutMultiLinksList;
+    private MaterialCardView cardInlineMultiRecent;
+    private LinearLayout layoutInlineMultiRecentList;
+
+    private static class MultiDownloadBatch {
+        final String url;
+        final List<ZipEntryInfo> entries;
+
+        MultiDownloadBatch(String url, List<ZipEntryInfo> entries) {
+            this.url = url;
+            this.entries = entries;
+        }
+    }
 
     private ActivityResultLauncher<Intent> folderPickerLauncher;
 
@@ -101,11 +136,18 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         setContentView(R.layout.activity_main);
 
         settingsStore = new SettingsStore(this);
+        multiSessionStore = new MultiSessionStore(this);
         registerFolderPicker();
         bindViews();
+        injectModeAndMultiUi();
         applyEdgeToEdgeInsets();
         setupListeners();
-        checkPermissions();
+
+        if (!multiSessionStore.hasSeenWelcome()) {
+            showWelcomeOnboarding();
+        } else {
+            checkPermissions();
+        }
 
         String savedUrl = settingsStore.getLastUrl();
         if (!savedUrl.isEmpty()) etUrl.setText(savedUrl);
@@ -116,6 +158,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         refreshDestinationPreview();
         tvDashWorkers.setText("Workers: 0/" + settingsStore.getWorkers());
         refreshHistoryCards();
+        refreshInlineMultiRecentCard();
 
         boolean handledShare = handleIncomingIntent(getIntent());
 
@@ -148,6 +191,10 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         updateBatteryButtonVisibility();
         btnClearTemp.setEnabled(!DownloadService.isRunning);
         refreshHistoryCards();
+        refreshInlineMultiRecentCard();
+        if (welcomeDialogController != null) {
+            welcomeDialogController.refreshPermissions();
+        }
     }
 
     @Override
@@ -156,20 +203,342 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         DownloadService.setUiCallback(null);
     }
 
+    private void showWelcomeOnboarding() {
+        welcomeDialogController = MultiSessionStore.showFirstLaunchWelcomeDialog(
+                this,
+                new MultiSessionStore.WelcomeActionCallback() {
+                    @Override
+                    public void onOpenGuide() {
+                        multiSessionStore.setHasSeenWelcome(true);
+                        welcomeDialogController = null;
+                        MultiSessionStore.showAppGuideDialog(MainActivity.this, MainActivity.this::showWelcomeOnboarding);
+                    }
+
+                    @Override
+                    public void onFinished() {
+                        multiSessionStore.setHasSeenWelcome(true);
+                        welcomeDialogController = null;
+                    }
+                }
+        );
+    }
+
+    private void injectModeAndMultiUi() {
+        // 1. Add '?' App Guide button next to Settings in Top Bar
+        if (btnSettings != null && btnSettings.getParent() instanceof ViewGroup) {
+            ViewGroup topActions = (ViewGroup) btnSettings.getParent();
+            int settingsIdx = topActions.indexOfChild(btnSettings);
+            MaterialButton btnGuide = new MaterialButton(
+                    this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+            btnGuide.setText("?");
+            btnGuide.setTextSize(14f);
+            btnGuide.setTypeface(null, Typeface.BOLD);
+            btnGuide.setMinWidth(dpToPx(40));
+            btnGuide.setMinimumWidth(dpToPx(40));
+            btnGuide.setPadding(dpToPx(8), 0, dpToPx(8), 0);
+            btnGuide.setContentDescription("App Guide");
+            LinearLayout.LayoutParams gLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            gLp.rightMargin = dpToPx(6);
+            btnGuide.setLayoutParams(gLp);
+            btnGuide.setOnClickListener(v ->
+                    MultiSessionStore.showAppGuideDialog(this, this::showWelcomeOnboarding));
+            topActions.addView(btnGuide, Math.max(0, settingsIdx));
+        }
+
+        // 2. Inject Single / Multi-Link Mode Switcher & Link Health Card around etUrl
+        ViewGroup urlContainer = findContainerContaining(etUrl);
+        if (urlContainer != null) {
+            int urlBlockIndex = findDirectChildIndexContaining(urlContainer, etUrl);
+
+            toggleExtractMode = new MaterialButtonToggleGroup(this);
+            toggleExtractMode.setSingleSelection(true);
+            toggleExtractMode.setSelectionRequired(true);
+            LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            tLp.bottomMargin = dpToPx(8);
+            toggleExtractMode.setLayoutParams(tLp);
+
+            MaterialButton btnSingle = new MaterialButton(
+                    this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+            btnModeSingleId = View.generateViewId();
+            btnSingle.setId(btnModeSingleId);
+            btnSingle.setText("Single ZIP");
+            btnSingle.setAllCaps(false);
+            btnSingle.setLayoutParams(new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            MaterialButton btnMulti = new MaterialButton(
+                    this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+            btnModeMultiId = View.generateViewId();
+            btnMulti.setId(btnModeMultiId);
+            btnMulti.setText("Multi-Link (Season)");
+            btnMulti.setAllCaps(false);
+            btnMulti.setLayoutParams(new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            toggleExtractMode.addView(btnSingle);
+            toggleExtractMode.addView(btnMulti);
+            toggleExtractMode.check(btnModeSingleId);
+
+            urlContainer.addView(toggleExtractMode, Math.max(0, urlBlockIndex));
+
+            // Multi-Link Per-URL Health Card (shown in Multi Mode when links are loaded)
+            cardMultiLinks = new MaterialCardView(this);
+            cardMultiLinks.setRadius(dpToPx(12));
+            cardMultiLinks.setCardElevation(0f);
+            cardMultiLinks.setStrokeWidth(dpToPx(1));
+            cardMultiLinks.setVisibility(View.GONE);
+            LinearLayout.LayoutParams mCardLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            mCardLp.topMargin = dpToPx(8);
+            cardMultiLinks.setLayoutParams(mCardLp);
+
+            LinearLayout mInner = new LinearLayout(this);
+            mInner.setOrientation(LinearLayout.VERTICAL);
+            mInner.setPadding(dpToPx(12), dpToPx(10), dpToPx(12), dpToPx(10));
+
+            TextView tvLinksHeader = new TextView(this);
+            tvLinksHeader.setText("Multi-Link Status (Tap any link to replace if expired)");
+            tvLinksHeader.setTextSize(12f);
+            tvLinksHeader.setTypeface(null, Typeface.BOLD);
+            tvLinksHeader.setPadding(0, 0, 0, dpToPx(6));
+            mInner.addView(tvLinksHeader);
+
+            layoutMultiLinksList = new LinearLayout(this);
+            layoutMultiLinksList.setOrientation(LinearLayout.VERTICAL);
+            mInner.addView(layoutMultiLinksList);
+
+            cardMultiLinks.addView(mInner);
+            int insertAfterUrlIdx = findDirectChildIndexContaining(urlContainer, btnInspect);
+            if (insertAfterUrlIdx < 0) insertAfterUrlIdx = urlContainer.getChildCount() - 1;
+            urlContainer.addView(cardMultiLinks, insertAfterUrlIdx + 1);
+
+            // Inline Multi Recent Card (shown in Multi Mode so saved seasons are immediately accessible)
+            cardInlineMultiRecent = new MaterialCardView(this);
+            cardInlineMultiRecent.setRadius(dpToPx(12));
+            cardInlineMultiRecent.setCardElevation(0f);
+            cardInlineMultiRecent.setStrokeWidth(dpToPx(1));
+            cardInlineMultiRecent.setVisibility(View.GONE);
+            LinearLayout.LayoutParams rCardLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rCardLp.topMargin = dpToPx(8);
+            cardInlineMultiRecent.setLayoutParams(rCardLp);
+
+            LinearLayout rInner = new LinearLayout(this);
+            rInner.setOrientation(LinearLayout.VERTICAL);
+            rInner.setPadding(dpToPx(12), dpToPx(10), dpToPx(12), dpToPx(10));
+
+            TextView tvInlineHeader = new TextView(this);
+            tvInlineHeader.setText("Recent Multi Seasons (Separate History)");
+            tvInlineHeader.setTextSize(12.5f);
+            tvInlineHeader.setTypeface(null, Typeface.BOLD);
+            tvInlineHeader.setPadding(0, 0, 0, dpToPx(6));
+            rInner.addView(tvInlineHeader);
+
+            layoutInlineMultiRecentList = new LinearLayout(this);
+            layoutInlineMultiRecentList.setOrientation(LinearLayout.VERTICAL);
+            rInner.addView(layoutInlineMultiRecentList);
+
+            cardInlineMultiRecent.addView(rInner);
+            urlContainer.addView(cardInlineMultiRecent, insertAfterUrlIdx + 2);
+
+            toggleExtractMode.addOnButtonCheckedListener((group, checkedId, isChecked) -> {
+                if (!isChecked) return;
+                boolean targetMulti = (checkedId == btnModeMultiId);
+                if (targetMulti != isMultiMode) {
+                    switchExtractionMode(targetMulti);
+                }
+            });
+        }
+    }
+
+    private ViewGroup findContainerContaining(View target) {
+        if (target == null) return null;
+        View current = target;
+        while (current.getParent() instanceof ViewGroup) {
+            ViewGroup parent = (ViewGroup) current.getParent();
+            if (parent instanceof LinearLayout && parent.getId() != R.id.rootLayout) {
+                if (parent.getChildCount() >= 3) {
+                    return parent;
+                }
+            }
+            current = parent;
+        }
+        return (target.getParent() instanceof ViewGroup) ? (ViewGroup) target.getParent() : null;
+    }
+
+    private int findDirectChildIndexContaining(ViewGroup parent, View target) {
+        if (parent == null || target == null) return -1;
+        for (int i = 0; i < parent.getChildCount(); i++) {
+            View child = parent.getChildAt(i);
+            if (child == target || isDescendant(child, target)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private boolean isDescendant(View root, View target) {
+        if (root == target) return true;
+        if (!(root instanceof ViewGroup)) return false;
+        ViewGroup vg = (ViewGroup) root;
+        for (int i = 0; i < vg.getChildCount(); i++) {
+            if (isDescendant(vg.getChildAt(i), target)) return true;
+        }
+        return false;
+    }
+
+    private void switchExtractionMode(boolean enableMulti) {
+        // Save active session to its respective Recent store before switching
+        saveActiveSessionToRecent();
+
+        isMultiMode = enableMulti;
+        clearWorkspaceState(false);
+
+        if (isMultiMode) {
+            etUrl.setSingleLine(false);
+            etUrl.setMinLines(3);
+            etUrl.setMaxLines(6);
+            etUrl.setGravity(Gravity.TOP | Gravity.START);
+            etUrl.setInputType(InputType.TYPE_CLASS_TEXT
+                    | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                    | InputType.TYPE_TEXT_VARIATION_URI);
+            etUrl.setHint("Paste 2 or more split ZIP URLs (one per line)");
+            btnInspect.setText("Inspect All");
+            refreshMultiLinksCard();
+            refreshInlineMultiRecentCard();
+        } else {
+            etUrl.setSingleLine(true);
+            etUrl.setMinLines(1);
+            etUrl.setMaxLines(1);
+            etUrl.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+            etUrl.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+            etUrl.setHint("Paste direct ZIP URL");
+            btnInspect.setText("Inspect");
+            if (cardMultiLinks != null) cardMultiLinks.setVisibility(View.GONE);
+            if (cardInlineMultiRecent != null) cardInlineMultiRecent.setVisibility(View.GONE);
+        }
+    }
+
+    private void saveActiveSessionToRecent() {
+        if (!isMultiMode) {
+            String url = etUrl.getText().toString().trim();
+            if (currentIndex != null && (url.startsWith("http://") || url.startsWith("https://"))) {
+                String subFolder = etSubfolder.getText().toString().trim();
+                File destDir = settingsStore.resolveOutputDir(subFolder);
+                String sessionLabel = !subFolder.isEmpty() ? subFolder : destDir.getName();
+                settingsStore.addSavedSession(
+                        sessionLabel,
+                        url,
+                        settingsStore.getBaseDir().getAbsolutePath(),
+                        subFolder,
+                        currentIndex.archiveSize,
+                        currentIndex.entries.size(),
+                        currentIndex.fingerprint
+                );
+            }
+        } else {
+            if (!activeMultiLinks.isEmpty()) {
+                String id = (activeMultiSessionId != null)
+                        ? activeMultiSessionId
+                        : UUID.randomUUID().toString();
+                activeMultiSessionId = id;
+                String name = !activeMultiSessionName.isEmpty()
+                        ? activeMultiSessionName
+                        : (!etSubfolder.getText().toString().trim().isEmpty()
+                            ? etSubfolder.getText().toString().trim()
+                            : MultiSessionStore.detectSeasonName(extractUrlsFromList(activeMultiLinks)));
+                int done = 0;
+                int total = 0;
+                if (currentIndex != null) {
+                    total = currentIndex.entries.size();
+                    for (ZipEntryInfo e : currentIndex.entries) {
+                        if (isAlreadyDone(e)) done++;
+                    }
+                }
+                multiSessionStore.saveMultiSession(new MultiSessionStore.MultiSession(
+                        id,
+                        name,
+                        settingsStore.getBaseDir().getAbsolutePath(),
+                        new ArrayList<>(activeMultiLinks),
+                        done,
+                        total,
+                        System.currentTimeMillis()
+                ));
+                refreshInlineMultiRecentCard();
+            }
+        }
+    }
+
+    private void clearWorkspaceState(boolean clearUrlText) {
+        if (clearUrlText) {
+            etUrl.setText("");
+        }
+        etSubfolder.setText("");
+        currentIndex = null;
+        previousSelectionIds = null;
+        activeMultiSessionId = null;
+        activeMultiSessionName = "";
+        activeMultiLinks.clear();
+        entrySourceUrlMap.clear();
+        adapter.setItems(new ArrayList<>());
+        tvArchiveInfo.setText("");
+        tvSelectedSummary.setText("0 selected\n0 B");
+        View cardSel = findViewById(R.id.cardSelection);
+        if (cardSel != null) cardSel.setVisibility(View.GONE);
+        layoutBottomBar.setVisibility(View.GONE);
+        refreshDestinationPreview();
+        refreshMultiLinksCard();
+        refreshInlineMultiRecentCard();
+    }
+
+    private List<String> extractUrlsFromText(String rawText) {
+        List<String> urls = new ArrayList<>();
+        if (rawText == null || rawText.trim().isEmpty()) return urls;
+        Matcher m = URL_EXTRACT_PATTERN.matcher(rawText);
+        while (m.find()) {
+            String u = m.group(0).trim();
+            if (!urls.contains(u)) {
+                urls.add(u);
+            }
+        }
+        return urls;
+    }
+
+    private List<String> extractUrlsFromList(List<MultiSessionStore.LinkEntry> entries) {
+        List<String> urls = new ArrayList<>();
+        for (MultiSessionStore.LinkEntry e : entries) {
+            urls.add(e.url);
+        }
+        return urls;
+    }
+
     private boolean handleIncomingIntent(Intent intent) {
         if (intent == null) return false;
         if (Intent.ACTION_SEND.equals(intent.getAction()) && "text/plain".equals(intent.getType())) {
             String shared = intent.getStringExtra(Intent.EXTRA_TEXT);
             if (shared != null) {
-                Matcher m = URL_EXTRACT_PATTERN.matcher(shared);
-                if (m.find()) {
-                    String extractedUrl = m.group(0);
+                List<String> sharedUrls = extractUrlsFromText(shared);
+                if (!sharedUrls.isEmpty()) {
                     toggleTabs.check(R.id.btnTabBrowse);
                     switchTab(true);
-                    etUrl.setText(extractedUrl);
-                    etSubfolder.setText("");
-                    autoSuggestSubfolderFromUrl(extractedUrl);
-                    inspectRemoteZip();
+                    if (sharedUrls.size() > 1) {
+                        if (!isMultiMode && toggleExtractMode != null) {
+                            toggleExtractMode.check(btnModeMultiId);
+                        }
+                        etUrl.setText(TextUtils.join("\n", sharedUrls));
+                        inspectRemoteZip();
+                    } else {
+                        if (isMultiMode && toggleExtractMode != null) {
+                            toggleExtractMode.check(btnModeSingleId);
+                        }
+                        String extractedUrl = sharedUrls.get(0);
+                        etUrl.setText(extractedUrl);
+                        etSubfolder.setText("");
+                        autoSuggestSubfolderFromUrl(extractedUrl);
+                        inspectRemoteZip();
+                    }
                     return true;
                 }
             }
@@ -319,7 +688,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         });
 
         btnSettings.setOnClickListener(v -> showSettingsDialog());
-        btnHistory.setOnClickListener(v -> showSavedSessionsDialog());
+        btnHistory.setOnClickListener(v -> showSavedSessionsDialog(isMultiMode));
 
         btnPaste.setOnClickListener(v -> {
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
@@ -329,16 +698,34 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                     CharSequence text = data.getItemAt(0).coerceToText(this);
                     if (text != null) {
                         String pasted = text.toString().trim();
-                        etUrl.setText(pasted);
-                        autoSuggestSubfolderFromUrl(pasted);
+                        if (isMultiMode) {
+                            String existing = etUrl.getText().toString().trim();
+                            if (existing.isEmpty()) {
+                                etUrl.setText(pasted);
+                            } else if (!existing.contains(pasted)) {
+                                etUrl.setText(existing + "\n" + pasted);
+                            }
+                            etUrl.setSelection(etUrl.getText().length());
+                        } else {
+                            etUrl.setText(pasted);
+                            autoSuggestSubfolderFromUrl(pasted);
+                        }
                     }
                 }
             }
         });
 
+        // Clear current screen AND save active session into its respective Recent list
         btnClearUrl.setOnClickListener(v -> {
-            etUrl.setText("");
+            boolean hadSession = currentIndex != null || !activeMultiLinks.isEmpty();
+            saveActiveSessionToRecent();
+            clearWorkspaceState(true);
             etUrl.requestFocus();
+            if (hadSession) {
+                Toast.makeText(this,
+                        isMultiMode ? "Saved to Multi Recent & cleared" : "Saved to Single Recent & cleared",
+                        Toast.LENGTH_SHORT).show();
+            }
         });
 
         btnPickFolder.setOnClickListener(v -> {
@@ -369,7 +756,13 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
             startActivity(intent);
         });
 
-        btnInspect.setOnClickListener(v -> inspectRemoteZip());
+        btnInspect.setOnClickListener(v -> {
+            if (isMultiMode) {
+                startMultiLinkInspectionFlow();
+            } else {
+                inspectRemoteZip();
+            }
+        });
 
         chipGroupFilter.setOnCheckedStateChangeListener((group, checkedIds) -> {
             if (checkedIds.isEmpty()) return;
@@ -431,6 +824,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         btnUpdateLink.setOnClickListener(v -> showUpdateLinkDialog(false));
 
         btnStop.setOnClickListener(v -> {
+            multiDownloadQueue.clear();
             Intent i = new Intent(this, DownloadService.class).setAction(DownloadService.ACTION_STOP);
             startService(i);
         });
@@ -442,146 +836,698 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         return e.localStatus.startsWith("COMPLETED") || e.localStatus.startsWith("WATCHED");
     }
 
-    private void showSavedSessionsDialog() {
-        List<SettingsStore.SavedSession> sessions = settingsStore.getSavedSessions();
-        if (sessions.isEmpty()) {
-            Toast.makeText(this, "No recent ZIP archives saved yet", Toast.LENGTH_SHORT).show();
+    // =========================================================================
+    // MULTI-LINK INSPECTION, AUTO-NAMING, & LINK HEALTH
+    // =========================================================================
+    private void startMultiLinkInspectionFlow() {
+        List<String> parsedUrls = extractUrlsFromText(etUrl.getText().toString());
+        if (parsedUrls.isEmpty()) {
+            Toast.makeText(this, "Paste at least one http/https ZIP URL", Toast.LENGTH_SHORT).show();
             return;
         }
 
-        ScrollView scroll = new ScrollView(this);
-        LinearLayout container = new LinearLayout(this);
-        container.setOrientation(LinearLayout.VERTICAL);
+        // If already named (e.g. reopened from Multi Recent), inspect directly
+        if (activeMultiSessionId != null && !activeMultiSessionName.isEmpty()) {
+            syncActiveLinksWithUrls(parsedUrls);
+            etSubfolder.setText(activeMultiSessionName);
+            inspectMultiLinks(activeMultiSessionName);
+            return;
+        }
+
+        String suggested = !etSubfolder.getText().toString().trim().isEmpty()
+                ? SettingsStore.sanitizeFolderName(etSubfolder.getText().toString().trim())
+                : MultiSessionStore.detectSeasonName(parsedUrls);
+
+        multiSessionStore.showConfirmSessionNameDialog(
+                this,
+                "Confirm Season / Session Name",
+                "Save & Inspect",
+                suggested,
+                null,
+                confirmedName -> {
+                    activeMultiSessionId = UUID.randomUUID().toString();
+                    activeMultiSessionName = confirmedName;
+                    etSubfolder.setText(confirmedName);
+                    syncActiveLinksWithUrls(parsedUrls);
+                    inspectMultiLinks(confirmedName);
+                }
+        );
+    }
+
+    private void syncActiveLinksWithUrls(List<String> urls) {
+        Map<String, MultiSessionStore.LinkEntry> oldByUrl = new LinkedHashMap<>();
+        for (MultiSessionStore.LinkEntry entry : activeMultiLinks) {
+            oldByUrl.put(entry.url, entry);
+        }
+        activeMultiLinks.clear();
+        for (String u : urls) {
+            MultiSessionStore.LinkEntry existing = oldByUrl.get(u);
+            if (existing != null) {
+                activeMultiLinks.add(existing);
+            } else {
+                activeMultiLinks.add(new MultiSessionStore.LinkEntry(u, MultiSessionStore.HEALTH_UNCHECKED, 0));
+            }
+        }
+        refreshMultiLinksCard();
+    }
+
+    private void inspectMultiLinks(String sessionName) {
+        if (activeMultiLinks.isEmpty()) return;
+        settingsStore.saveLastFolder(sessionName);
+        File destDir = settingsStore.resolveOutputDir(sessionName);
+        long defaultChunkSize = settingsStore.getChunkSizeBytes();
+
+        pbInspect.setVisibility(View.VISIBLE);
+        btnInspect.setEnabled(false);
+        tvArchiveInfo.setText("Inspecting " + activeMultiLinks.size() + " ZIP link(s) and merging episodes...");
+
+        final List<MultiSessionStore.LinkEntry> snapshot = new ArrayList<>(activeMultiLinks);
+
+        new Thread(() -> {
+            RemoteZipReader reader = new RemoteZipReader();
+            RemoteZipReader.ArchiveIndex baseIndex = null;
+            List<ZipEntryInfo> mergedEntries = new ArrayList<>();
+            Map<ZipEntryInfo, String> localSourceMap = new IdentityHashMap<>();
+            long totalSize = 0L;
+            int okLinks = 0;
+            int failedLinks = 0;
+
+            for (MultiSessionStore.LinkEntry linkEntry : snapshot) {
+                try {
+                    RemoteZipReader.ArchiveIndex idx = reader.readIndex(linkEntry.url);
+                    if (baseIndex == null) {
+                        baseIndex = idx;
+                    }
+                    totalSize += idx.archiveSize;
+                    linkEntry.health = MultiSessionStore.HEALTH_OK;
+                    linkEntry.episodeCount = idx.entries.size();
+                    okLinks++;
+
+                    for (ZipEntryInfo item : idx.entries) {
+                        mergedEntries.add(item);
+                        localSourceMap.put(item, linkEntry.url);
+                    }
+                } catch (Exception ex) {
+                    failedLinks++;
+                    String msg = ex.getMessage() != null ? ex.getMessage() : "";
+                    if (msg.contains("HTTP 401") || msg.contains("HTTP 403") || msg.contains("HTTP 410")) {
+                        linkEntry.health = MultiSessionStore.HEALTH_EXPIRED;
+                    } else {
+                        linkEntry.health = MultiSessionStore.HEALTH_FAILED;
+                    }
+                    linkEntry.episodeCount = 0;
+                }
+            }
+
+            if (baseIndex == null || mergedEntries.isEmpty()) {
+                final int finalFailed = failedLinks;
+                runOnUiThread(() -> {
+                    pbInspect.setVisibility(View.GONE);
+                    btnInspect.setEnabled(true);
+                    activeMultiLinks.clear();
+                    activeMultiLinks.addAll(snapshot);
+                    refreshMultiLinksCard();
+                    saveActiveSessionToRecent();
+                    tvArchiveInfo.setText("Could not inspect links (" + finalFailed + " failed/expired). Tap any red link above to replace.");
+                });
+                return;
+            }
+
+            // Deduplicate identical filenames across split ZIP mirrors if any
+            List<ZipEntryInfo> uniqueMerged = new ArrayList<>();
+            Set<String> seenNames = new HashSet<>();
+            for (ZipEntryInfo e : mergedEntries) {
+                String key = e.baseName.toLowerCase(Locale.ROOT);
+                if (!seenNames.contains(key)) {
+                    seenNames.add(key);
+                    uniqueMerged.add(e);
+                }
+            }
+
+            baseIndex.entries.clear();
+            baseIndex.entries.addAll(uniqueMerged);
+            baseIndex.archiveSize = totalSize;
+
+            Set<String> completedHistoryNames = new HashSet<>();
+            for (ZipEntryInfo item : baseIndex.entries) {
+                File target = new File(destDir, item.baseName);
+                if (SettingsStore.isValidFile(target, item)) {
+                    completedHistoryNames.add(item.baseName.toLowerCase(Locale.ROOT));
+                }
+            }
+            SettingsStore.scanLocalStatus(destDir, baseIndex.entries, defaultChunkSize, completedHistoryNames);
+
+            currentSortMode = ZipEntryInfo.SORT_EPISODE;
+            List<ZipEntryInfo> sorted = new ArrayList<>(baseIndex.entries);
+            Collections.sort(sorted, ZipEntryInfo.getComparator(ZipEntryInfo.SORT_EPISODE));
+
+            int doneCount = 0;
+            int lastDoneIdx = -1;
+            String lastDoneName = "";
+            boolean anyCompletedOrPartial = false;
+
+            for (int i = 0; i < sorted.size(); i++) {
+                ZipEntryInfo item = sorted.get(i);
+                item.selected = false;
+                if (isAlreadyDone(item)) {
+                    doneCount++;
+                    anyCompletedOrPartial = true;
+                    lastDoneIdx = i;
+                    lastDoneName = item.baseName;
+                } else if (item.localStatus.startsWith("PARTIAL")) {
+                    anyCompletedOrPartial = true;
+                    item.selected = true;
+                }
+            }
+
+            ZipEntryInfo nextUpEntry = null;
+            int searchStart = (lastDoneIdx >= 0) ? (lastDoneIdx + 1) : 0;
+            for (int i = searchStart; i < sorted.size(); i++) {
+                if ("NOT STARTED".equals(sorted.get(i).localStatus)) {
+                    nextUpEntry = sorted.get(i);
+                    break;
+                }
+            }
+            if (nextUpEntry != null && anyCompletedOrPartial) {
+                nextUpEntry.selected = true;
+            }
+
+            final RemoteZipReader.ArchiveIndex finalIndex = baseIndex;
+            final int finalOk = okLinks;
+            final int finalFailed = failedLinks;
+            final int finalDone = doneCount;
+            final boolean showUnfinished = anyCompletedOrPartial;
+            final String finalLastDone = lastDoneName;
+            final String finalNextUp = nextUpEntry != null ? nextUpEntry.baseName : "";
+
+            runOnUiThread(() -> {
+                pbInspect.setVisibility(View.GONE);
+                btnInspect.setEnabled(true);
+                currentIndex = finalIndex;
+                previousSelectionIds = Collections.emptySet();
+                entrySourceUrlMap.clear();
+                entrySourceUrlMap.putAll(localSourceMap);
+
+                activeMultiLinks.clear();
+                activeMultiLinks.addAll(snapshot);
+                refreshMultiLinksCard();
+
+                if (activeMultiSessionId == null) {
+                    activeMultiSessionId = UUID.randomUUID().toString();
+                }
+                multiSessionStore.saveMultiSession(new MultiSessionStore.MultiSession(
+                        activeMultiSessionId,
+                        sessionName,
+                        settingsStore.getBaseDir().getAbsolutePath(),
+                        new ArrayList<>(activeMultiLinks),
+                        finalDone,
+                        finalIndex.entries.size(),
+                        System.currentTimeMillis()
+                ));
+                refreshInlineMultiRecentCard();
+
+                btnSortOrder.setText(ZipEntryInfo.getSortLabel(currentSortMode));
+                StringBuilder info = new StringBuilder();
+                info.append(String.format(Locale.US,
+                        "%s • %s • %d merged file(s) (%d/%d links OK)",
+                        sessionName,
+                        EntryAdapter.formatBytes(finalIndex.archiveSize),
+                        finalIndex.entries.size(),
+                        finalOk,
+                        finalOk + finalFailed));
+                if (!finalLastDone.isEmpty() || !finalNextUp.isEmpty()) {
+                    info.append("\n");
+                    if (!finalLastDone.isEmpty()) info.append("Last done: ").append(finalLastDone);
+                    if (!finalNextUp.isEmpty()) {
+                        if (!finalLastDone.isEmpty()) info.append("  •  ");
+                        info.append("Next up: ").append(finalNextUp);
+                    }
+                }
+                tvArchiveInfo.setText(info.toString());
+
+                btnResumePrev.setVisibility(View.GONE);
+                btnSelectUnfinished.setVisibility(showUnfinished ? View.VISIBLE : View.GONE);
+                findViewById(R.id.cardSelection).setVisibility(View.VISIBLE);
+                if (toggleTabs.getCheckedButtonId() == R.id.btnTabBrowse) {
+                    layoutBottomBar.setVisibility(View.VISIBLE);
+                }
+                applyFilter();
+                updateSelectedSummary();
+            });
+        }).start();
+    }
+
+    private void refreshMultiLinksCard() {
+        if (cardMultiLinks == null || layoutMultiLinksList == null) return;
+        if (!isMultiMode || activeMultiLinks.isEmpty()) {
+            cardMultiLinks.setVisibility(View.GONE);
+            return;
+        }
+        cardMultiLinks.setVisibility(View.VISIBLE);
+        layoutMultiLinksList.removeAllViews();
+
+        for (int i = 0; i < activeMultiLinks.size(); i++) {
+            final int index = i;
+            final MultiSessionStore.LinkEntry entry = activeMultiLinks.get(i);
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dpToPx(6), dpToPx(6), dpToPx(6), dpToPx(6));
+            row.setClickable(true);
+            row.setFocusable(true);
+
+            TextView tvUrlPart = new TextView(this);
+            tvUrlPart.setText("#" + (i + 1) + "  " + entry.url);
+            tvUrlPart.setTextSize(12f);
+            tvUrlPart.setSingleLine(true);
+            tvUrlPart.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            tvUrlPart.setLayoutParams(new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            row.addView(tvUrlPart);
+
+            TextView tvBadge = new TextView(this);
+            tvBadge.setTextSize(11f);
+            tvBadge.setTypeface(null, Typeface.BOLD);
+            tvBadge.setPadding(dpToPx(8), dpToPx(2), dpToPx(4), dpToPx(2));
+
+            if (MultiSessionStore.HEALTH_OK.equals(entry.health)) {
+                tvBadge.setText("OK (" + entry.episodeCount + " eps)");
+                tvBadge.setTextColor(Color.parseColor("#2E7D32"));
+            } else if (MultiSessionStore.HEALTH_EXPIRED.equals(entry.health)) {
+                tvBadge.setText("EXPIRED • Tap to fix");
+                tvBadge.setTextColor(Color.parseColor("#C62828"));
+            } else if (MultiSessionStore.HEALTH_FAILED.equals(entry.health)) {
+                tvBadge.setText("FAILED • Tap to fix");
+                tvBadge.setTextColor(Color.parseColor("#C62828"));
+            } else {
+                tvBadge.setText("Ready");
+                tvBadge.setTextColor(Color.parseColor("#546E7A"));
+            }
+            row.addView(tvBadge);
+
+            row.setOnClickListener(v ->
+                    MultiSessionStore.showReplaceSingleLinkDialog(this, index + 1, entry.url, freshUrl -> {
+                        activeMultiLinks.set(index,
+                                new MultiSessionStore.LinkEntry(freshUrl, MultiSessionStore.HEALTH_UNCHECKED, 0));
+                        etUrl.setText(TextUtils.join("\n", extractUrlsFromList(activeMultiLinks)));
+                        refreshMultiLinksCard();
+                        String folderName = !activeMultiSessionName.isEmpty()
+                                ? activeMultiSessionName
+                                : etSubfolder.getText().toString().trim();
+                        inspectMultiLinks(folderName);
+                    })
+            );
+
+            layoutMultiLinksList.addView(row);
+        }
+    }
+
+    private void refreshInlineMultiRecentCard() {
+        if (cardInlineMultiRecent == null || layoutInlineMultiRecentList == null) return;
+        if (!isMultiMode) {
+            cardInlineMultiRecent.setVisibility(View.GONE);
+            return;
+        }
+        List<MultiSessionStore.MultiSession> sessions = multiSessionStore.getMultiSessions();
+        cardInlineMultiRecent.setVisibility(View.VISIBLE);
+        layoutInlineMultiRecentList.removeAllViews();
+
+        if (sessions.isEmpty()) {
+            TextView tvEmpty = new TextView(this);
+            tvEmpty.setText("No saved Multi seasons yet. Paste 2+ split ZIP links above and tap Inspect All.");
+            tvEmpty.setTextSize(12f);
+            tvEmpty.setAlpha(0.75f);
+            layoutInlineMultiRecentList.addView(tvEmpty);
+            return;
+        }
+
+        int limit = Math.min(4, sessions.size());
+        for (int i = 0; i < limit; i++) {
+            final MultiSessionStore.MultiSession s = sessions.get(i);
+            layoutInlineMultiRecentList.addView(buildMultiSessionItemView(s, i > 0, null));
+        }
+    }
+
+    private View buildMultiSessionItemView(
+            MultiSessionStore.MultiSession s,
+            boolean addTopMargin,
+            AlertDialog parentDialogToDismiss
+    ) {
+        MaterialCardView card = new MaterialCardView(this);
+        card.setRadius(dpToPx(12));
+        card.setCardElevation(0f);
+        card.setStrokeWidth(dpToPx(1));
+        card.setClickable(true);
+        card.setFocusable(true);
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        if (addTopMargin) cardLp.topMargin = dpToPx(8);
+        card.setLayoutParams(cardLp);
+
+        LinearLayout inner = new LinearLayout(this);
+        inner.setOrientation(LinearLayout.HORIZONTAL);
+        inner.setGravity(Gravity.CENTER_VERTICAL);
+        inner.setPadding(dpToPx(12), dpToPx(10), dpToPx(6), dpToPx(10));
+
+        LinearLayout textCol = new LinearLayout(this);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+        textCol.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView tvTitle = new TextView(this);
+        tvTitle.setText(s.sessionName);
+        tvTitle.setTextSize(14.5f);
+        tvTitle.setTypeface(null, Typeface.BOLD);
+        tvTitle.setSingleLine(true);
+        tvTitle.setEllipsize(TextUtils.TruncateAt.END);
+        textCol.addView(tvTitle);
+
+        int expiredCount = 0;
+        for (MultiSessionStore.LinkEntry l : s.links) {
+            if (MultiSessionStore.HEALTH_EXPIRED.equals(l.health)
+                    || MultiSessionStore.HEALTH_FAILED.equals(l.health)) {
+                expiredCount++;
+            }
+        }
+        String meta = String.format(Locale.US, "%d link(s) • %d/%d episodes done",
+                s.links.size(), s.completedEpisodes, s.totalEpisodes);
+        if (expiredCount > 0) {
+            meta += "  •  " + expiredCount + " link expired";
+        }
+
+        TextView tvMeta = new TextView(this);
+        tvMeta.setText(meta);
+        tvMeta.setTextSize(12f);
+        tvMeta.setTextColor(expiredCount > 0 ? Color.parseColor("#C62828") : Color.parseColor("#546E7A"));
+        tvMeta.setPadding(0, dpToPx(2), 0, 0);
+        textCol.addView(tvMeta);
+
+        inner.addView(textCol);
+
+        MaterialButton btnMenu = new MaterialButton(
+                this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        btnMenu.setText("⋮");
+        btnMenu.setTextSize(15f);
+        btnMenu.setMinWidth(dpToPx(36));
+        btnMenu.setMinimumWidth(dpToPx(36));
+        btnMenu.setPadding(dpToPx(6), 0, dpToPx(6), 0);
+        btnMenu.setOnClickListener(v -> {
+            PopupMenu popup = new PopupMenu(this, v);
+            popup.getMenu().add(0, 1, 0, "Rename Season");
+            popup.getMenu().add(0, 2, 1, "Remove from Recent");
+            popup.setOnMenuItemClickListener(menuItem -> {
+                if (menuItem.getItemId() == 1) {
+                    multiSessionStore.showConfirmSessionNameDialog(
+                            this,
+                            "Rename Saved Season",
+                            "Rename",
+                            s.sessionName,
+                            s.id,
+                            newName -> {
+                                multiSessionStore.renameMultiSession(s.id, newName);
+                                if (s.id.equals(activeMultiSessionId)) {
+                                    activeMultiSessionName = newName;
+                                    etSubfolder.setText(newName);
+                                }
+                                refreshInlineMultiRecentCard();
+                                if (parentDialogToDismiss != null && parentDialogToDismiss.isShowing()) {
+                                    parentDialogToDismiss.dismiss();
+                                    showSavedSessionsDialog(true);
+                                }
+                            }
+                    );
+                    return true;
+                } else if (menuItem.getItemId() == 2) {
+                    multiSessionStore.deleteMultiSession(s.id);
+                    refreshInlineMultiRecentCard();
+                    if (parentDialogToDismiss != null && parentDialogToDismiss.isShowing()) {
+                        parentDialogToDismiss.dismiss();
+                        showSavedSessionsDialog(true);
+                    }
+                    return true;
+                }
+                return false;
+            });
+            popup.show();
+        });
+        inner.addView(btnMenu);
+
+        card.addView(inner);
+        card.setOnClickListener(v -> {
+            if (parentDialogToDismiss != null && parentDialogToDismiss.isShowing()) {
+                parentDialogToDismiss.dismiss();
+            }
+            openMultiSession(s);
+        });
+        return card;
+    }
+
+    private void openMultiSession(MultiSessionStore.MultiSession session) {
+        if (!isMultiMode && toggleExtractMode != null) {
+            toggleExtractMode.check(btnModeMultiId);
+        }
+        if (!session.baseDir.isEmpty()) {
+            settingsStore.saveBaseDir(new File(session.baseDir));
+        }
+        activeMultiSessionId = session.id;
+        activeMultiSessionName = session.sessionName;
+        activeMultiLinks.clear();
+        activeMultiLinks.addAll(session.links);
+
+        etSubfolder.setText(session.sessionName);
+        etUrl.setText(TextUtils.join("\n", extractUrlsFromList(session.links)));
+        toggleTabs.check(R.id.btnTabBrowse);
+        switchTab(true);
+        refreshDestinationPreview();
+        refreshMultiLinksCard();
+        inspectMultiLinks(session.sessionName);
+    }
+
+    // =========================================================================
+    // SPLIT RECENT SESSIONS DIALOG (Single Tab | Multi Tab)
+    // =========================================================================
+    private void showSavedSessionsDialog(boolean startOnMultiTab) {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
         int pad = dpToPx(16);
-        container.setPadding(pad, dpToPx(10), pad, dpToPx(4));
-        scroll.addView(container);
+        root.setPadding(pad, dpToPx(10), pad, dpToPx(4));
+
+        MaterialButtonToggleGroup tabToggle = new MaterialButtonToggleGroup(this);
+        tabToggle.setSingleSelection(true);
+        tabToggle.setSelectionRequired(true);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tLp.bottomMargin = dpToPx(10);
+        tabToggle.setLayoutParams(tLp);
+
+        List<SettingsStore.SavedSession> singleSessions = settingsStore.getSavedSessions();
+        List<MultiSessionStore.MultiSession> multiSessions = multiSessionStore.getMultiSessions();
+
+        MaterialButton btnTabSingle = new MaterialButton(
+                this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        int tabSingleId = View.generateViewId();
+        btnTabSingle.setId(tabSingleId);
+        btnTabSingle.setText("Single (" + singleSessions.size() + ")");
+        btnTabSingle.setAllCaps(false);
+        btnTabSingle.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        MaterialButton btnTabMulti = new MaterialButton(
+                this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        int tabMultiId = View.generateViewId();
+        btnTabMulti.setId(tabMultiId);
+        btnTabMulti.setText("Multi (" + multiSessions.size() + ")");
+        btnTabMulti.setAllCaps(false);
+        btnTabMulti.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        tabToggle.addView(btnTabSingle);
+        tabToggle.addView(btnTabMulti);
+        root.addView(tabToggle);
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout listContainer = new LinearLayout(this);
+        listContainer.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(listContainer);
+        root.addView(scroll);
 
         final AlertDialog[] dialogHolder = new AlertDialog[1];
 
-        for (int i = 0; i < sessions.size(); i++) {
-            final int idx = i;
-            final SettingsStore.SavedSession s = sessions.get(i);
-
-            MaterialCardView card = new MaterialCardView(this);
-            card.setRadius(dpToPx(14));
-            card.setCardElevation(0f);
-            card.setStrokeWidth(dpToPx(1));
-            card.setClickable(true);
-            card.setFocusable(true);
-            LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            if (i > 0) cardLp.topMargin = dpToPx(10);
-            card.setLayoutParams(cardLp);
-
-            LinearLayout inner = new LinearLayout(this);
-            inner.setOrientation(LinearLayout.VERTICAL);
-            inner.setPadding(dpToPx(14), dpToPx(12), dpToPx(10), dpToPx(12));
-
-            LinearLayout topRow = new LinearLayout(this);
-            topRow.setOrientation(LinearLayout.HORIZONTAL);
-            topRow.setGravity(Gravity.CENTER_VERTICAL);
-
-            TextView tvTitle = new TextView(this);
-            String folderTitle = s.subFolder.isEmpty() ? s.title : s.subFolder;
-            tvTitle.setText(folderTitle);
-            tvTitle.setTextSize(15f);
-            tvTitle.setTypeface(null, Typeface.BOLD);
-            tvTitle.setSingleLine(true);
-            tvTitle.setEllipsize(TextUtils.TruncateAt.END);
-            LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            tvTitle.setLayoutParams(titleLp);
-            topRow.addView(tvTitle);
-
-            MaterialButton btnRemove = new MaterialButton(
-                    this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
-            btnRemove.setText("✕");
-            btnRemove.setTextSize(12f);
-            btnRemove.setMinWidth(dpToPx(36));
-            btnRemove.setMinimumWidth(dpToPx(36));
-            btnRemove.setPadding(dpToPx(6), 0, dpToPx(6), 0);
-            btnRemove.setOnClickListener(v -> {
-                settingsStore.removeSavedSession(idx);
-                if (dialogHolder[0] != null) dialogHolder[0].dismiss();
-                showSavedSessionsDialog();
-            });
-            topRow.addView(btnRemove);
-            inner.addView(topRow);
-
-            TextView tvMeta = new TextView(this);
-            tvMeta.setText(String.format(Locale.US, "%s • %d file(s)",
-                    EntryAdapter.formatBytes(s.archiveSize), s.fileCount));
-            tvMeta.setTextSize(12.5f);
-            tvMeta.setAlpha(0.8f);
-            tvMeta.setPadding(0, dpToPx(2), 0, 0);
-            inner.addView(tvMeta);
-
-            if (!s.partialName.isEmpty()) {
-                TextView tvPartial = new TextView(this);
-                tvPartial.setText(String.format(Locale.US, "● Partial (%d%%): %s",
-                        s.partialPct, s.partialName));
-                tvPartial.setTextColor(Color.parseColor("#EF6C00"));
-                tvPartial.setTextSize(12f);
-                tvPartial.setTypeface(null, Typeface.BOLD);
-                tvPartial.setSingleLine(true);
-                tvPartial.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-                tvPartial.setPadding(0, dpToPx(5), 0, 0);
-                inner.addView(tvPartial);
+        Runnable renderSingle = () -> {
+            listContainer.removeAllViews();
+            List<SettingsStore.SavedSession> list = settingsStore.getSavedSessions();
+            if (list.isEmpty()) {
+                TextView empty = new TextView(this);
+                empty.setText("No Single ZIP archives saved yet.");
+                empty.setAlpha(0.75f);
+                empty.setPadding(0, dpToPx(12), 0, dpToPx(12));
+                listContainer.addView(empty);
+                return;
             }
+            for (int i = 0; i < list.size(); i++) {
+                final int idx = i;
+                final SettingsStore.SavedSession s = list.get(i);
 
-            if (!s.lastCompletedName.isEmpty()) {
-                TextView tvLast = new TextView(this);
-                tvLast.setText("✓ Last done: " + s.lastCompletedName);
-                tvLast.setTextColor(Color.parseColor("#2E7D32"));
-                tvLast.setTextSize(12f);
-                tvLast.setSingleLine(true);
-                tvLast.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-                tvLast.setPadding(0, dpToPx(3), 0, 0);
-                inner.addView(tvLast);
-            } else if (s.partialName.isEmpty()) {
-                TextView tvNone = new TextView(this);
-                tvNone.setText("Tap to inspect & select next episodes");
-                tvNone.setTextSize(11.5f);
-                tvNone.setAlpha(0.65f);
-                tvNone.setPadding(0, dpToPx(4), 0, 0);
-                inner.addView(tvNone);
+                MaterialCardView card = new MaterialCardView(this);
+                card.setRadius(dpToPx(14));
+                card.setCardElevation(0f);
+                card.setStrokeWidth(dpToPx(1));
+                card.setClickable(true);
+                card.setFocusable(true);
+                LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                if (i > 0) cardLp.topMargin = dpToPx(10);
+                card.setLayoutParams(cardLp);
+
+                LinearLayout inner = new LinearLayout(this);
+                inner.setOrientation(LinearLayout.VERTICAL);
+                inner.setPadding(dpToPx(14), dpToPx(12), dpToPx(10), dpToPx(12));
+
+                LinearLayout topRow = new LinearLayout(this);
+                topRow.setOrientation(LinearLayout.HORIZONTAL);
+                topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+                TextView tvTitle = new TextView(this);
+                String folderTitle = s.subFolder.isEmpty() ? s.title : s.subFolder;
+                tvTitle.setText(folderTitle);
+                tvTitle.setTextSize(15f);
+                tvTitle.setTypeface(null, Typeface.BOLD);
+                tvTitle.setSingleLine(true);
+                tvTitle.setEllipsize(TextUtils.TruncateAt.END);
+                tvTitle.setLayoutParams(new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                topRow.addView(tvTitle);
+
+                MaterialButton btnRemove = new MaterialButton(
+                        this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+                btnRemove.setText("✕");
+                btnRemove.setTextSize(12f);
+                btnRemove.setMinWidth(dpToPx(36));
+                btnRemove.setMinimumWidth(dpToPx(36));
+                btnRemove.setPadding(dpToPx(6), 0, dpToPx(6), 0);
+                btnRemove.setOnClickListener(v -> {
+                    settingsStore.removeSavedSession(idx);
+                    if (dialogHolder[0] != null) dialogHolder[0].dismiss();
+                    showSavedSessionsDialog(false);
+                });
+                topRow.addView(btnRemove);
+                inner.addView(topRow);
+
+                TextView tvMeta = new TextView(this);
+                tvMeta.setText(String.format(Locale.US, "%s • %d file(s)",
+                        EntryAdapter.formatBytes(s.archiveSize), s.fileCount));
+                tvMeta.setTextSize(12.5f);
+                tvMeta.setAlpha(0.8f);
+                tvMeta.setPadding(0, dpToPx(2), 0, 0);
+                inner.addView(tvMeta);
+
+                if (!s.partialName.isEmpty()) {
+                    TextView tvPartial = new TextView(this);
+                    tvPartial.setText(String.format(Locale.US, "● Partial (%d%%): %s",
+                            s.partialPct, s.partialName));
+                    tvPartial.setTextColor(Color.parseColor("#EF6C00"));
+                    tvPartial.setTextSize(12f);
+                    tvPartial.setTypeface(null, Typeface.BOLD);
+                    tvPartial.setSingleLine(true);
+                    tvPartial.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+                    tvPartial.setPadding(0, dpToPx(5), 0, 0);
+                    inner.addView(tvPartial);
+                }
+
+                if (!s.lastCompletedName.isEmpty()) {
+                    TextView tvLast = new TextView(this);
+                    tvLast.setText("✓ Last done: " + s.lastCompletedName);
+                    tvLast.setTextColor(Color.parseColor("#2E7D32"));
+                    tvLast.setTextSize(12f);
+                    tvLast.setSingleLine(true);
+                    tvLast.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+                    tvLast.setPadding(0, dpToPx(3), 0, 0);
+                    inner.addView(tvLast);
+                } else if (s.partialName.isEmpty()) {
+                    TextView tvNone = new TextView(this);
+                    tvNone.setText("Tap to inspect & select next episodes");
+                    tvNone.setTextSize(11.5f);
+                    tvNone.setAlpha(0.65f);
+                    tvNone.setPadding(0, dpToPx(4), 0, 0);
+                    inner.addView(tvNone);
+                }
+
+                card.addView(inner);
+                card.setOnClickListener(v -> {
+                    if (dialogHolder[0] != null) dialogHolder[0].dismiss();
+                    if (isMultiMode && toggleExtractMode != null) {
+                        toggleExtractMode.check(btnModeSingleId);
+                    }
+                    if (!s.baseDir.isEmpty()) {
+                        settingsStore.saveBaseDir(new File(s.baseDir));
+                    }
+                    etSubfolder.setText(s.subFolder);
+                    etUrl.setText(s.url);
+                    if (!s.fingerprint.isEmpty()) {
+                        settingsStore.saveCurrentFingerprint(s.fingerprint);
+                    }
+                    toggleTabs.check(R.id.btnTabBrowse);
+                    switchTab(true);
+                    refreshDestinationPreview();
+                    inspectRemoteZip();
+                });
+                listContainer.addView(card);
             }
+        };
 
-            card.addView(inner);
-            card.setOnClickListener(v -> {
-                if (dialogHolder[0] != null) dialogHolder[0].dismiss();
-                if (!s.baseDir.isEmpty()) {
-                    settingsStore.saveBaseDir(new File(s.baseDir));
-                }
-                etSubfolder.setText(s.subFolder);
-                etUrl.setText(s.url);
-                if (!s.fingerprint.isEmpty()) {
-                    settingsStore.saveCurrentFingerprint(s.fingerprint);
-                }
-                toggleTabs.check(R.id.btnTabBrowse);
-                switchTab(true);
-                refreshDestinationPreview();
-                inspectRemoteZip();
-            });
-            container.addView(card);
-        }
+        Runnable renderMulti = () -> {
+            listContainer.removeAllViews();
+            List<MultiSessionStore.MultiSession> list = multiSessionStore.getMultiSessions();
+            if (list.isEmpty()) {
+                TextView empty = new TextView(this);
+                empty.setText("No Multi-Link seasons saved yet. Switch to Multi-Link mode and paste 2+ ZIP URLs.");
+                empty.setAlpha(0.75f);
+                empty.setPadding(0, dpToPx(12), 0, dpToPx(12));
+                listContainer.addView(empty);
+                return;
+            }
+            for (int i = 0; i < list.size(); i++) {
+                listContainer.addView(buildMultiSessionItemView(list.get(i), i > 0, dialogHolder[0]));
+            }
+        };
+
+        tabToggle.addOnButtonCheckedListener((group, checkedId, isChecked) -> {
+            if (!isChecked) return;
+            if (checkedId == tabMultiId) {
+                renderMulti.run();
+            } else {
+                renderSingle.run();
+            }
+        });
 
         dialogHolder[0] = new MaterialAlertDialogBuilder(this)
-                .setTitle("Recent ZIP Archives (" + sessions.size() + "/5)")
-                .setView(scroll)
-                .setNeutralButton("Clear All", (d, w) -> {
+                .setTitle("Recent Sessions")
+                .setView(root)
+                .setNeutralButton("Clear Single", (d, w) -> {
                     settingsStore.clearSavedSessions();
-                    Toast.makeText(this, "Recent ZIP history cleared", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, "Single ZIP history cleared", Toast.LENGTH_SHORT).show();
                 })
                 .setNegativeButton("Close", null)
-                .show();
+                .create();
+
+        if (startOnMultiTab) {
+            tabToggle.check(tabMultiId);
+            renderMulti.run();
+        } else {
+            tabToggle.check(tabSingleId);
+            renderSingle.run();
+        }
+        dialogHolder[0].show();
     }
 
     private void showSettingsDialog() {
+        ScrollView scroll = new ScrollView(this);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         int pad = dpToPx(22);
         root.setPadding(pad, dpToPx(14), pad, dpToPx(6));
+        scroll.addView(root);
 
         TextView tvW = new TextView(this);
         tvW.setText("Parallel Workers (1–12):");
@@ -660,9 +1606,33 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         }
         root.addView(rg);
 
+        // App Guide & Permissions Setup buttons inside Settings
+        MaterialButton btnOpenGuide = new MaterialButton(
+                this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        btnOpenGuide.setText("App Guide (How to Use Single & Multi Mode)");
+        btnOpenGuide.setAllCaps(false);
+        LinearLayout.LayoutParams guideLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        guideLp.topMargin = dpToPx(14);
+        btnOpenGuide.setLayoutParams(guideLp);
+        btnOpenGuide.setOnClickListener(v ->
+                MultiSessionStore.showAppGuideDialog(this, this::showWelcomeOnboarding));
+        root.addView(btnOpenGuide);
+
+        MaterialButton btnOpenPermissions = new MaterialButton(
+                this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        btnOpenPermissions.setText("Permissions & Welcome Setup");
+        btnOpenPermissions.setAllCaps(false);
+        LinearLayout.LayoutParams permLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        permLp.topMargin = dpToPx(6);
+        btnOpenPermissions.setLayoutParams(permLp);
+        btnOpenPermissions.setOnClickListener(v -> showWelcomeOnboarding());
+        root.addView(btnOpenPermissions);
+
         new MaterialAlertDialogBuilder(this)
-                .setTitle("Engine Settings")
-                .setView(root)
+                .setTitle("Engine Settings & Guide")
+                .setView(scroll)
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Save", (d, w) -> {
                     int chosenWorkers = workers[0];
@@ -1006,7 +1976,6 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                 SettingsStore.scanLocalStatus(destDir, index.entries, defaultChunkSize, completedHistoryNames);
                 Set<String> prevIds = settingsStore.getPreviousSelection(index.fingerprint);
 
-                // Sort in Episode order by default to detect Last Done & Next Up accurately
                 currentSortMode = ZipEntryInfo.SORT_EPISODE;
                 List<ZipEntryInfo> sortedByEpisode = new ArrayList<>(index.entries);
                 Collections.sort(sortedByEpisode, ZipEntryInfo.getComparator(ZipEntryInfo.SORT_EPISODE));
@@ -1032,7 +2001,6 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                     }
                 }
 
-                // Find immediate Next Up entry after the last completed episode
                 ZipEntryInfo nextUpEntry = null;
                 int searchStart = (lastDoneIdx >= 0) ? (lastDoneIdx + 1) : 0;
                 for (int i = searchStart; i < sortedByEpisode.size(); i++) {
@@ -1077,6 +2045,10 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                     btnInspect.setEnabled(true);
                     currentIndex = index;
                     previousSelectionIds = prevIds;
+                    entrySourceUrlMap.clear();
+                    for (ZipEntryInfo e : index.entries) {
+                        entrySourceUrlMap.put(e, url);
+                    }
                     btnSortOrder.setText(ZipEntryInfo.getSortLabel(currentSortMode));
 
                     if (diskPartial != null && !DownloadService.isRunning) {
@@ -1236,11 +2208,38 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
 
     private void launchDownload(String url, String subFolder, File destDir, List<ZipEntryInfo> selected) {
         expiredPromptShown = false;
-        settingsStore.saveSelection(url, subFolder, currentIndex.fingerprint, selected);
+        multiDownloadQueue.clear();
 
-        DownloadService.pendingUrl = url;
+        if (!isMultiMode) {
+            settingsStore.saveSelection(url, subFolder, currentIndex.fingerprint, selected);
+            startServiceBatch(url, destDir, selected);
+            return;
+        }
+
+        // Multi-Link mode: group selected episodes by their source ZIP URL
+        Map<String, List<ZipEntryInfo>> groupedByUrl = new LinkedHashMap<>();
+        String fallbackUrl = !activeMultiLinks.isEmpty() ? activeMultiLinks.get(0).url : url;
+        for (ZipEntryInfo e : selected) {
+            String src = entrySourceUrlMap.get(e);
+            if (src == null || src.isEmpty()) src = fallbackUrl;
+            groupedByUrl.computeIfAbsent(src, k -> new ArrayList<>()).add(e);
+        }
+
+        for (Map.Entry<String, List<ZipEntryInfo>> batch : groupedByUrl.entrySet()) {
+            multiDownloadQueue.addLast(new MultiDownloadBatch(batch.getKey(), batch.getValue()));
+        }
+
+        MultiDownloadBatch first = multiDownloadQueue.pollFirst();
+        if (first != null) {
+            saveActiveSessionToRecent();
+            startServiceBatch(first.url, destDir, first.entries);
+        }
+    }
+
+    private void startServiceBatch(String batchUrl, File destDir, List<ZipEntryInfo> batchEntries) {
+        DownloadService.pendingUrl = batchUrl;
         DownloadService.pendingDestDir = destDir;
-        DownloadService.pendingEntries = selected;
+        DownloadService.pendingEntries = batchEntries;
         DownloadService.pendingWorkers = settingsStore.getWorkers();
         DownloadService.pendingChunkSizeBytes = settingsStore.getChunkSizeBytes();
 
@@ -1300,7 +2299,12 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
     @Override
     public void onFileVerified(ZipEntryInfo info) {
         if (currentIndex != null && info != null) {
-            settingsStore.recordArchiveCompleted(currentIndex.fingerprint, info.baseName);
+            if (!isMultiMode) {
+                settingsStore.recordArchiveCompleted(currentIndex.fingerprint, info.baseName);
+            } else {
+                info.localStatus = "COMPLETED";
+                saveActiveSessionToRecent();
+            }
         }
         runOnUiThread(this::refreshHistoryCards);
     }
@@ -1308,6 +2312,15 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
     @Override
     public void onComplete(int totalVerified) {
         runOnUiThread(() -> {
+            MultiDownloadBatch nextBatch = multiDownloadQueue.pollFirst();
+            if (nextBatch != null && DownloadService.pendingDestDir != null) {
+                Toast.makeText(this, "Part finished — starting next archive...", Toast.LENGTH_SHORT).show();
+                startServiceBatch(nextBatch.url, DownloadService.pendingDestDir, nextBatch.entries);
+                return;
+            }
+            if (isMultiMode) {
+                saveActiveSessionToRecent();
+            }
             Toast.makeText(this, "All " + totalVerified + " file(s) CRC32 verified!", Toast.LENGTH_LONG).show();
             tvDashSpeed.setText("COMPLETED ✓ (" + totalVerified + " file(s) verified)");
             tvDashWorkers.setText("Workers: 0/" + settingsStore.getWorkers());
@@ -1320,6 +2333,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
     @Override
     public void onError(String message) {
         runOnUiThread(() -> {
+            multiDownloadQueue.clear();
             Toast.makeText(this, "Error: " + message, Toast.LENGTH_LONG).show();
             tvDashSpeed.setText("Error: " + message);
             tvDashWorkers.setText("Tap Update Expired Link if URL expired");
@@ -1332,6 +2346,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
     @Override
     public void onCancelled() {
         runOnUiThread(() -> {
+            multiDownloadQueue.clear();
             Toast.makeText(this, "Stopped. Completed chunks kept for resume.", Toast.LENGTH_SHORT).show();
             tvDashSpeed.setText("Stopped (chunks saved for resume)");
             tvDashWorkers.setText("Workers: 0/" + settingsStore.getWorkers());
