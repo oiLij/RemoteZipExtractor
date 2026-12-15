@@ -1,4 +1,4 @@
-package com.remotezip.extractor.ui
+package com.lijesh.remotezip.ui
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
