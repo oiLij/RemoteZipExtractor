@@ -11,6 +11,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -33,6 +34,7 @@ public class SettingsStore {
     private static final String KEY_RECENT_COMPLETED = "recent_completed_files";
     private static final String KEY_PARTIAL_FILE = "latest_partial_file";
     private static final String KEY_SAVED_SESSIONS = "saved_zip_sessions";
+    private static final String KEY_ARCHIVE_HISTORY_PREFIX = "archive_history_";
     private static final Pattern CHUNK_PATTERN = Pattern.compile("(\\d{12})\\.(part|tmp)");
 
     public static class RecentItem {
@@ -69,9 +71,13 @@ public class SettingsStore {
         public final long archiveSize;
         public final int fileCount;
         public final String fingerprint;
+        public final String lastCompletedName;
+        public final String partialName;
+        public final int partialPct;
 
         public SavedSession(String title, String url, String baseDir, String subFolder,
-                            long archiveSize, int fileCount, String fingerprint) {
+                            long archiveSize, int fileCount, String fingerprint,
+                            String lastCompletedName, String partialName, int partialPct) {
             this.title = title;
             this.url = url;
             this.baseDir = baseDir;
@@ -79,6 +85,19 @@ public class SettingsStore {
             this.archiveSize = archiveSize;
             this.fileCount = fileCount;
             this.fingerprint = fingerprint;
+            this.lastCompletedName = lastCompletedName;
+            this.partialName = partialName;
+            this.partialPct = partialPct;
+        }
+    }
+
+    public static class ArchiveHistory {
+        public final Set<String> completedBaseNames;
+        public final String lastCompletedName;
+
+        public ArchiveHistory(Set<String> completedBaseNames, String lastCompletedName) {
+            this.completedBaseNames = completedBaseNames;
+            this.lastCompletedName = lastCompletedName;
         }
     }
 
@@ -199,11 +218,104 @@ public class SettingsStore {
                 .apply();
     }
 
+    public void recordArchiveCompleted(String fingerprint, String baseName) {
+        if (fingerprint == null || fingerprint.isEmpty() || baseName == null || baseName.trim().isEmpty()) {
+            return;
+        }
+        String cleanName = baseName.trim();
+        ArchiveHistory current = getArchiveHistory(fingerprint);
+        Set<String> names = new HashSet<>(current.completedBaseNames);
+        names.add(cleanName.toLowerCase(Locale.ROOT));
+
+        try {
+            JSONObject obj = new JSONObject();
+            JSONArray arr = new JSONArray();
+            for (String n : names) arr.put(n);
+            obj.put("names", arr);
+            obj.put("last", cleanName);
+            prefs.edit().putString(KEY_ARCHIVE_HISTORY_PREFIX + fingerprint, obj.toString()).apply();
+        } catch (Exception ignored) {
+        }
+        updateSessionProgress(fingerprint, cleanName, "", 0);
+    }
+
+    public ArchiveHistory getArchiveHistory(String fingerprint) {
+        Set<String> names = new HashSet<>();
+        String last = "";
+        if (fingerprint == null || fingerprint.isEmpty()) {
+            return new ArchiveHistory(names, last);
+        }
+        String raw = prefs.getString(KEY_ARCHIVE_HISTORY_PREFIX + fingerprint, "");
+        if (!raw.isEmpty()) {
+            try {
+                JSONObject obj = new JSONObject(raw);
+                JSONArray arr = obj.optJSONArray("names");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        names.add(arr.getString(i).toLowerCase(Locale.ROOT));
+                    }
+                }
+                last = obj.optString("last", "");
+            } catch (Exception ignored) {
+            }
+        }
+        return new ArchiveHistory(names, last);
+    }
+
+    public void updateSessionProgress(String fingerprint, String lastCompletedName, String partialName, int partialPct) {
+        if (fingerprint == null || fingerprint.isEmpty()) return;
+        List<SavedSession> existing = getSavedSessions();
+        boolean changed = false;
+        List<SavedSession> updated = new ArrayList<>();
+        for (SavedSession s : existing) {
+            if (fingerprint.equals(s.fingerprint)) {
+                String newLast = (lastCompletedName != null && !lastCompletedName.isEmpty())
+                        ? lastCompletedName : s.lastCompletedName;
+                String newPartial = (partialName != null) ? partialName : s.partialName;
+                int newPct = (partialName != null) ? partialPct : s.partialPct;
+                if (lastCompletedName != null && !lastCompletedName.isEmpty()
+                        && lastCompletedName.equalsIgnoreCase(newPartial)) {
+                    newPartial = "";
+                    newPct = 0;
+                }
+                updated.add(new SavedSession(
+                        s.title, s.url, s.baseDir, s.subFolder,
+                        s.archiveSize, s.fileCount, s.fingerprint,
+                        newLast, newPartial, newPct
+                ));
+                changed = true;
+            } else {
+                updated.add(s);
+            }
+        }
+        if (changed) {
+            writeSavedSessions(updated);
+        }
+    }
+
     public void addSavedSession(String title, String url, String baseDir, String subFolder,
                                 long archiveSize, int fileCount, String fingerprint) {
         if (url == null || url.trim().isEmpty()) return;
         String cleanTitle = (title != null && !title.trim().isEmpty()) ? title.trim() : "Remote ZIP";
         List<SavedSession> existing = getSavedSessions();
+
+        String prevLast = "";
+        String prevPartial = "";
+        int prevPct = 0;
+        for (SavedSession s : existing) {
+            boolean sameFp = fingerprint != null && !fingerprint.isEmpty() && fingerprint.equals(s.fingerprint);
+            boolean sameUrl = url.trim().equals(s.url);
+            if (sameFp || sameUrl) {
+                prevLast = s.lastCompletedName;
+                prevPartial = s.partialName;
+                prevPct = s.partialPct;
+                break;
+            }
+        }
+        if (prevLast.isEmpty() && fingerprint != null && !fingerprint.isEmpty()) {
+            prevLast = getArchiveHistory(fingerprint).lastCompletedName;
+        }
+
         List<SavedSession> updated = new ArrayList<>();
         updated.add(new SavedSession(
                 cleanTitle,
@@ -212,7 +324,10 @@ public class SettingsStore {
                 sanitizeFolderName(subFolder),
                 archiveSize,
                 fileCount,
-                fingerprint != null ? fingerprint : ""
+                fingerprint != null ? fingerprint : "",
+                prevLast,
+                prevPartial,
+                prevPct
         ));
         for (SavedSession s : existing) {
             boolean sameFp = fingerprint != null && !fingerprint.isEmpty() && fingerprint.equals(s.fingerprint);
@@ -222,8 +337,20 @@ public class SettingsStore {
             }
             if (updated.size() >= 5) break;
         }
+        writeSavedSessions(updated);
+    }
+
+    public void removeSavedSession(int index) {
+        List<SavedSession> existing = getSavedSessions();
+        if (index >= 0 && index < existing.size()) {
+            existing.remove(index);
+            writeSavedSessions(existing);
+        }
+    }
+
+    private void writeSavedSessions(List<SavedSession> sessions) {
         JSONArray arr = new JSONArray();
-        for (SavedSession s : updated) {
+        for (SavedSession s : sessions) {
             try {
                 JSONObject obj = new JSONObject();
                 obj.put("title", s.title);
@@ -233,6 +360,9 @@ public class SettingsStore {
                 obj.put("archiveSize", s.archiveSize);
                 obj.put("fileCount", s.fileCount);
                 obj.put("fingerprint", s.fingerprint);
+                obj.put("lastCompletedName", s.lastCompletedName);
+                obj.put("partialName", s.partialName);
+                obj.put("partialPct", s.partialPct);
                 arr.put(obj);
             } catch (Exception ignored) {
             }
@@ -256,7 +386,10 @@ public class SettingsStore {
                             obj.optString("subFolder", ""),
                             obj.optLong("archiveSize", 0L),
                             obj.optInt("fileCount", 0),
-                            obj.optString("fingerprint", "")
+                            obj.optString("fingerprint", ""),
+                            obj.optString("lastCompletedName", ""),
+                            obj.optString("partialName", ""),
+                            obj.optInt("partialPct", 0)
                     ));
                 }
             }
@@ -271,11 +404,12 @@ public class SettingsStore {
 
     public void addRecentCompleted(String name, long size, String folder) {
         if (name == null || name.trim().isEmpty()) return;
+        String cleanName = name.trim();
         List<RecentItem> list = getRecentCompleted();
         List<RecentItem> updated = new ArrayList<>();
-        updated.add(new RecentItem(name.trim(), size, folder != null ? folder : ""));
+        updated.add(new RecentItem(cleanName, size, folder != null ? folder : ""));
         for (RecentItem item : list) {
-            if (!item.name.equalsIgnoreCase(name.trim())) {
+            if (!item.name.equalsIgnoreCase(cleanName)) {
                 updated.add(item);
             }
             if (updated.size() >= 4) break;
@@ -293,8 +427,13 @@ public class SettingsStore {
         }
         prefs.edit().putString(KEY_RECENT_COMPLETED, arr.toString()).apply();
 
+        String activeFp = getPreviousFingerprint();
+        if (!activeFp.isEmpty()) {
+            recordArchiveCompleted(activeFp, cleanName);
+        }
+
         PartialItem p = getPartialFile();
-        if (p != null && p.name.equalsIgnoreCase(name.trim())) {
+        if (p != null && p.name.equalsIgnoreCase(cleanName)) {
             clearPartialFile();
         }
     }
@@ -332,6 +471,11 @@ public class SettingsStore {
             obj.put("folder", folder != null ? folder : "");
             prefs.edit().putString(KEY_PARTIAL_FILE, obj.toString()).apply();
         } catch (Exception ignored) {
+        }
+        String activeFp = getPreviousFingerprint();
+        if (!activeFp.isEmpty() && totalBytes > 0) {
+            int pct = (int) Math.min(100, (savedBytes * 100L) / totalBytes);
+            updateSessionProgress(activeFp, null, name.trim(), pct);
         }
     }
 
@@ -435,6 +579,11 @@ public class SettingsStore {
     }
 
     public static void scanLocalStatus(File destDir, List<ZipEntryInfo> entries, long defaultChunkSize) {
+        scanLocalStatus(destDir, entries, defaultChunkSize, Collections.emptySet());
+    }
+
+    public static void scanLocalStatus(File destDir, List<ZipEntryInfo> entries, long defaultChunkSize,
+                                       Set<String> completedHistoryNames) {
         for (ZipEntryInfo item : entries) {
             File target = new File(destDir, item.baseName);
             if (isValidFile(target, item)) {
@@ -446,6 +595,9 @@ public class SettingsStore {
             if (savedBytes > 0) {
                 int pct = (int) Math.min(100, (savedBytes * 100L) / Math.max(1L, payloadSize));
                 item.localStatus = String.format(Locale.US, "PARTIAL (~%d%%)", pct);
+            } else if (completedHistoryNames != null
+                    && completedHistoryNames.contains(item.baseName.toLowerCase(Locale.ROOT))) {
+                item.localStatus = "WATCHED / DELETED ✓";
             } else {
                 item.localStatus = "NOT STARTED";
             }
