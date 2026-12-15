@@ -159,11 +159,14 @@ public class RemoteZipReader {
                 }
             }
 
-            if (!filename.endsWith("/") && !filename.endsWith("\\")) {
-                entries.add(new ZipEntryInfo(
-                        filename, compressType, crc, compressSize, fileSize, localHeaderOffset
-                ));
-            }
+                if (!filename.endsWith("/") && !filename.endsWith("\\")) {
+                    ZipEntryInfo entry = new ZipEntryInfo(
+                            filename, compressType, crc, compressSize, fileSize, localHeaderOffset
+                    );
+                    entry.originalIndex = entries.size();
+                    entries.add(entry);
+                }
+ 
             pos = nextPos;
         }
 
