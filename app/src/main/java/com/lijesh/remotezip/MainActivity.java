@@ -966,7 +966,6 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
 
             baseIndex.entries.clear();
             baseIndex.entries.addAll(uniqueMerged);
-            baseIndex.archiveSize = totalSize;
 
             Set<String> completedHistoryNames = new HashSet<>();
             for (ZipEntryInfo item : baseIndex.entries) {
@@ -1013,6 +1012,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
             }
 
             final RemoteZipReader.ArchiveIndex finalIndex = baseIndex;
+            final long finalTotalSize = totalSize;
             final int finalOk = okLinks;
             final int finalFailed = failedLinks;
             final int finalDone = doneCount;
@@ -1051,7 +1051,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                 info.append(String.format(Locale.US,
                         "%s • %s • %d merged file(s) (%d/%d links OK)",
                         sessionName,
-                        EntryAdapter.formatBytes(finalIndex.archiveSize),
+                        EntryAdapter.formatBytes(finalTotalSize),
                         finalIndex.entries.size(),
                         finalOk,
                         finalOk + finalFailed));
