@@ -7,6 +7,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
@@ -18,6 +19,7 @@ import android.provider.DocumentsContract;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
@@ -28,11 +30,13 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
@@ -54,6 +58,8 @@ import java.io.File;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -65,7 +71,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
 
     private EditText etUrl, etSubfolder, etSearch;
     private Button btnPaste, btnClearUrl, btnHistory, btnPickFolder, btnInspect, btnSettings, btnBattery;
-    private Button btnResumePrev, btnSelectUnfinished, btnSelectAll, btnStartDownload;
+    private Button btnResumePrev, btnSelectUnfinished, btnSelectAll, btnSortOrder, btnStartDownload;
     private Button btnPauseResume, btnUpdateLink, btnStop, btnClearTemp;
     private TextView tvBasePath, tvFullDestPreview, tvArchiveInfo, tvSelectedSummary;
     private TextView tvDashSpeed, tvDashWorkers, tvDashFile, tvDashFileStats, tvDashSeasonStats, tvDashDest;
@@ -84,6 +90,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
     private Set<String> previousSelectionIds;
     private String currentFilter = "all";
     private String searchQuery = "";
+    private int currentSortMode = ZipEntryInfo.SORT_EPISODE;
     private boolean expiredPromptShown = false;
 
     private ActivityResultLauncher<Intent> folderPickerLauncher;
@@ -260,6 +267,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         btnResumePrev = findViewById(R.id.btnResumePrev);
         btnSelectUnfinished = findViewById(R.id.btnSelectUnfinished);
         btnSelectAll = findViewById(R.id.btnSelectAll);
+        btnSortOrder = findViewById(R.id.btnSortOrder);
         btnStartDownload = findViewById(R.id.btnStartDownload);
 
         btnPauseResume = findViewById(R.id.btnPauseResume);
@@ -375,11 +383,16 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
             applyFilter();
         });
 
+        btnSortOrder.setOnClickListener(v -> {
+            currentSortMode = (currentSortMode + 1) % ZipEntryInfo.SORT_MODE_COUNT;
+            btnSortOrder.setText(ZipEntryInfo.getSortLabel(currentSortMode));
+            applyFilter();
+        });
+
         btnResumePrev.setOnClickListener(v -> {
             if (currentIndex == null || previousSelectionIds == null) return;
             for (ZipEntryInfo e : currentIndex.entries) {
-                e.selected = previousSelectionIds.contains(e.entryKey)
-                        && !e.localStatus.startsWith("COMPLETED");
+                e.selected = previousSelectionIds.contains(e.entryKey) && !isAlreadyDone(e);
             }
             adapter.notifyDataSetChanged();
             updateSelectedSummary();
@@ -388,7 +401,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         btnSelectUnfinished.setOnClickListener(v -> {
             List<ZipEntryInfo> visible = adapter.getDisplayed();
             for (ZipEntryInfo e : visible) {
-                e.selected = !e.localStatus.startsWith("COMPLETED");
+                e.selected = !isAlreadyDone(e);
             }
             adapter.notifyDataSetChanged();
             updateSelectedSummary();
@@ -425,35 +438,138 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         btnClearTemp.setOnClickListener(v -> promptClearTempChunks());
     }
 
+    private static boolean isAlreadyDone(ZipEntryInfo e) {
+        return e.localStatus.startsWith("COMPLETED") || e.localStatus.startsWith("WATCHED");
+    }
+
     private void showSavedSessionsDialog() {
         List<SettingsStore.SavedSession> sessions = settingsStore.getSavedSessions();
         if (sessions.isEmpty()) {
             Toast.makeText(this, "No recent ZIP archives saved yet", Toast.LENGTH_SHORT).show();
             return;
         }
-        String[] labels = new String[sessions.size()];
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        int pad = dpToPx(16);
+        container.setPadding(pad, dpToPx(10), pad, dpToPx(4));
+        scroll.addView(container);
+
+        final AlertDialog[] dialogHolder = new AlertDialog[1];
+
         for (int i = 0; i < sessions.size(); i++) {
-            SettingsStore.SavedSession s = sessions.get(i);
-            String folderTag = s.subFolder.isEmpty() ? "Root Folder" : s.subFolder;
-            labels[i] = String.format(Locale.US, "%s (%s • %d files)",
-                    folderTag, EntryAdapter.formatBytes(s.archiveSize), s.fileCount);
+            final int idx = i;
+            final SettingsStore.SavedSession s = sessions.get(i);
+
+            MaterialCardView card = new MaterialCardView(this);
+            card.setRadius(dpToPx(14));
+            card.setCardElevation(0f);
+            card.setStrokeWidth(dpToPx(1));
+            card.setClickable(true);
+            card.setFocusable(true);
+            LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) cardLp.topMargin = dpToPx(10);
+            card.setLayoutParams(cardLp);
+
+            LinearLayout inner = new LinearLayout(this);
+            inner.setOrientation(LinearLayout.VERTICAL);
+            inner.setPadding(dpToPx(14), dpToPx(12), dpToPx(10), dpToPx(12));
+
+            LinearLayout topRow = new LinearLayout(this);
+            topRow.setOrientation(LinearLayout.HORIZONTAL);
+            topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+            TextView tvTitle = new TextView(this);
+            String folderTitle = s.subFolder.isEmpty() ? s.title : s.subFolder;
+            tvTitle.setText(folderTitle);
+            tvTitle.setTextSize(15f);
+            tvTitle.setTypeface(null, Typeface.BOLD);
+            tvTitle.setSingleLine(true);
+            tvTitle.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            tvTitle.setLayoutParams(titleLp);
+            topRow.addView(tvTitle);
+
+            MaterialButton btnRemove = new MaterialButton(
+                    this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+            btnRemove.setText("✕");
+            btnRemove.setTextSize(12f);
+            btnRemove.setMinWidth(dpToPx(36));
+            btnRemove.setMinimumWidth(dpToPx(36));
+            btnRemove.setPadding(dpToPx(6), 0, dpToPx(6), 0);
+            btnRemove.setOnClickListener(v -> {
+                settingsStore.removeSavedSession(idx);
+                if (dialogHolder[0] != null) dialogHolder[0].dismiss();
+                showSavedSessionsDialog();
+            });
+            topRow.addView(btnRemove);
+            inner.addView(topRow);
+
+            TextView tvMeta = new TextView(this);
+            tvMeta.setText(String.format(Locale.US, "%s • %d file(s)",
+                    EntryAdapter.formatBytes(s.archiveSize), s.fileCount));
+            tvMeta.setTextSize(12.5f);
+            tvMeta.setAlpha(0.8f);
+            tvMeta.setPadding(0, dpToPx(2), 0, 0);
+            inner.addView(tvMeta);
+
+            if (!s.partialName.isEmpty()) {
+                TextView tvPartial = new TextView(this);
+                tvPartial.setText(String.format(Locale.US, "● Partial (%d%%): %s",
+                        s.partialPct, s.partialName));
+                tvPartial.setTextColor(Color.parseColor("#EF6C00"));
+                tvPartial.setTextSize(12f);
+                tvPartial.setTypeface(null, Typeface.BOLD);
+                tvPartial.setSingleLine(true);
+                tvPartial.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+                tvPartial.setPadding(0, dpToPx(5), 0, 0);
+                inner.addView(tvPartial);
+            }
+
+            if (!s.lastCompletedName.isEmpty()) {
+                TextView tvLast = new TextView(this);
+                tvLast.setText("✓ Last done: " + s.lastCompletedName);
+                tvLast.setTextColor(Color.parseColor("#2E7D32"));
+                tvLast.setTextSize(12f);
+                tvLast.setSingleLine(true);
+                tvLast.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+                tvLast.setPadding(0, dpToPx(3), 0, 0);
+                inner.addView(tvLast);
+            } else if (s.partialName.isEmpty()) {
+                TextView tvNone = new TextView(this);
+                tvNone.setText("Tap to inspect & select next episodes");
+                tvNone.setTextSize(11.5f);
+                tvNone.setAlpha(0.65f);
+                tvNone.setPadding(0, dpToPx(4), 0, 0);
+                inner.addView(tvNone);
+            }
+
+            card.addView(inner);
+            card.setOnClickListener(v -> {
+                if (dialogHolder[0] != null) dialogHolder[0].dismiss();
+                if (!s.baseDir.isEmpty()) {
+                    settingsStore.saveBaseDir(new File(s.baseDir));
+                }
+                etSubfolder.setText(s.subFolder);
+                etUrl.setText(s.url);
+                if (!s.fingerprint.isEmpty()) {
+                    settingsStore.saveCurrentFingerprint(s.fingerprint);
+                }
+                toggleTabs.check(R.id.btnTabBrowse);
+                switchTab(true);
+                refreshDestinationPreview();
+                inspectRemoteZip();
+            });
+            container.addView(card);
         }
-        new MaterialAlertDialogBuilder(this)
-                .setTitle("Recent ZIP Archives")
-                .setItems(labels, (d, which) -> {
-                    SettingsStore.SavedSession chosen = sessions.get(which);
-                    if (!chosen.baseDir.isEmpty()) {
-                        settingsStore.saveBaseDir(new File(chosen.baseDir));
-                    }
-                    etSubfolder.setText(chosen.subFolder);
-                    etUrl.setText(chosen.url);
-                    if (!chosen.fingerprint.isEmpty()) {
-                        settingsStore.saveCurrentFingerprint(chosen.fingerprint);
-                    }
-                    refreshDestinationPreview();
-                    inspectRemoteZip();
-                })
-                .setNeutralButton("Clear History", (d, w) -> {
+
+        dialogHolder[0] = new MaterialAlertDialogBuilder(this)
+                .setTitle("Recent ZIP Archives (" + sessions.size() + "/5)")
+                .setView(scroll)
+                .setNeutralButton("Clear All", (d, w) -> {
                     settingsStore.clearSavedSessions();
                     Toast.makeText(this, "Recent ZIP history cleared", Toast.LENGTH_SHORT).show();
                 })
@@ -617,7 +733,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                 tvName.setTextSize(13f);
                 tvName.setTypeface(null, Typeface.BOLD);
                 tvName.setSingleLine(true);
-                tvName.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+                tvName.setEllipsize(TextUtils.TruncateAt.MIDDLE);
                 row.addView(tvName);
 
                 TextView tvMeta = new TextView(this);
@@ -665,7 +781,8 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                     settingsStore.clearPartialFile();
                     refreshHistoryCards();
                     if (currentIndex != null) {
-                        SettingsStore.scanLocalStatus(destDir, currentIndex.entries, settingsStore.getChunkSizeBytes());
+                        Set<String> hist = settingsStore.getArchiveHistory(currentIndex.fingerprint).completedBaseNames;
+                        SettingsStore.scanLocalStatus(destDir, currentIndex.entries, settingsStore.getChunkSizeBytes(), hist);
                         adapter.notifyDataSetChanged();
                     }
                     Toast.makeText(this, "Reclaimed " + EntryAdapter.formatBytes(tempBytes), Toast.LENGTH_SHORT).show();
@@ -875,28 +992,74 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
             try {
                 RemoteZipReader reader = new RemoteZipReader();
                 RemoteZipReader.ArchiveIndex index = reader.readIndex(url);
-                SettingsStore.scanLocalStatus(destDir, index.entries, defaultChunkSize);
+
+                SettingsStore.ArchiveHistory history = settingsStore.getArchiveHistory(index.fingerprint);
+                Set<String> completedHistoryNames = new HashSet<>(history.completedBaseNames);
+                for (ZipEntryInfo item : index.entries) {
+                    File target = new File(destDir, item.baseName);
+                    if (SettingsStore.isValidFile(target, item)) {
+                        settingsStore.recordArchiveCompleted(index.fingerprint, item.baseName);
+                        completedHistoryNames.add(item.baseName.toLowerCase(Locale.ROOT));
+                    }
+                }
+                history = settingsStore.getArchiveHistory(index.fingerprint);
+                SettingsStore.scanLocalStatus(destDir, index.entries, defaultChunkSize, completedHistoryNames);
                 Set<String> prevIds = settingsStore.getPreviousSelection(index.fingerprint);
+
+                // Sort in Episode order by default to detect Last Done & Next Up accurately
+                currentSortMode = ZipEntryInfo.SORT_EPISODE;
+                List<ZipEntryInfo> sortedByEpisode = new ArrayList<>(index.entries);
+                Collections.sort(sortedByEpisode, ZipEntryInfo.getComparator(ZipEntryInfo.SORT_EPISODE));
 
                 ZipEntryInfo latestPartialOnDisk = null;
                 long latestPartialSaved = 0;
+                int lastDoneIdx = -1;
+                String lastDoneName = history.lastCompletedName;
                 boolean anyCompletedOrPartial = false;
-                for (ZipEntryInfo item : index.entries) {
-                    if (item.localStatus.startsWith("COMPLETED")) {
+
+                for (int i = 0; i < sortedByEpisode.size(); i++) {
+                    ZipEntryInfo item = sortedByEpisode.get(i);
+                    item.selected = false;
+                    if (item.localStatus.startsWith("COMPLETED") || item.localStatus.startsWith("WATCHED")) {
                         anyCompletedOrPartial = true;
+                        lastDoneIdx = i;
+                        lastDoneName = item.baseName;
                     } else if (item.localStatus.startsWith("PARTIAL")) {
                         anyCompletedOrPartial = true;
                         latestPartialOnDisk = item;
                         latestPartialSaved = SettingsStore.getSavedChunkBytes(item, destDir, defaultChunkSize);
-                    }
-                    if (!prevIds.isEmpty()) {
-                        item.selected = prevIds.contains(item.entryKey)
-                                && !item.localStatus.startsWith("COMPLETED");
+                        item.selected = true;
                     }
                 }
+
+                // Find immediate Next Up entry after the last completed episode
+                ZipEntryInfo nextUpEntry = null;
+                int searchStart = (lastDoneIdx >= 0) ? (lastDoneIdx + 1) : 0;
+                for (int i = searchStart; i < sortedByEpisode.size(); i++) {
+                    ZipEntryInfo candidate = sortedByEpisode.get(i);
+                    if ("NOT STARTED".equals(candidate.localStatus)) {
+                        nextUpEntry = candidate;
+                        break;
+                    }
+                }
+                if (nextUpEntry == null && lastDoneIdx >= 0) {
+                    for (int i = 0; i < sortedByEpisode.size(); i++) {
+                        ZipEntryInfo candidate = sortedByEpisode.get(i);
+                        if ("NOT STARTED".equals(candidate.localStatus)) {
+                            nextUpEntry = candidate;
+                            break;
+                        }
+                    }
+                }
+                if (nextUpEntry != null && anyCompletedOrPartial) {
+                    nextUpEntry.selected = true;
+                }
+
                 final ZipEntryInfo diskPartial = latestPartialOnDisk;
                 final long diskSaved = latestPartialSaved;
                 final boolean showUnfinishedBtn = anyCompletedOrPartial;
+                final String finalLastDone = lastDoneName;
+                final String finalNextUp = (nextUpEntry != null) ? nextUpEntry.baseName : "";
 
                 String sessionLabel = !subFolder.isEmpty() ? subFolder : destDir.getName();
                 settingsStore.addSavedSession(
@@ -914,6 +1077,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                     btnInspect.setEnabled(true);
                     currentIndex = index;
                     previousSelectionIds = prevIds;
+                    btnSortOrder.setText(ZipEntryInfo.getSortLabel(currentSortMode));
 
                     if (diskPartial != null && !DownloadService.isRunning) {
                         long totalPayload = (diskPartial.compressType == 8)
@@ -924,15 +1088,27 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
 
                     boolean singleNestedZip = index.entries.size() == 1
                             && index.entries.get(0).baseName.toLowerCase(Locale.ROOT).endsWith(".zip");
+                    StringBuilder infoText = new StringBuilder();
                     if (singleNestedZip) {
-                        tvArchiveInfo.setText(String.format(Locale.US,
+                        infoText.append(String.format(Locale.US,
                                 "ZIP Size: %s • 1 nested .zip inside (packed inside another ZIP)",
                                 EntryAdapter.formatBytes(index.archiveSize)));
                     } else {
-                        tvArchiveInfo.setText(String.format(Locale.US,
+                        infoText.append(String.format(Locale.US,
                                 "ZIP Size: %s • %d file(s) found",
                                 EntryAdapter.formatBytes(index.archiveSize), index.entries.size()));
                     }
+                    if (!finalLastDone.isEmpty() || !finalNextUp.isEmpty()) {
+                        infoText.append("\n");
+                        if (!finalLastDone.isEmpty()) {
+                            infoText.append("Last done: ").append(finalLastDone);
+                        }
+                        if (!finalNextUp.isEmpty()) {
+                            if (!finalLastDone.isEmpty()) infoText.append("  •  ");
+                            infoText.append("Next up: ").append(finalNextUp);
+                        }
+                    }
+                    tvArchiveInfo.setText(infoText.toString());
 
                     btnResumePrev.setVisibility(prevIds.isEmpty() ? View.GONE : View.VISIBLE);
                     btnSelectUnfinished.setVisibility(showUnfinishedBtn ? View.VISIBLE : View.GONE);
@@ -973,6 +1149,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
             }
             filtered.add(e);
         }
+        Collections.sort(filtered, ZipEntryInfo.getComparator(currentSortMode));
         adapter.setItems(filtered);
     }
 
@@ -986,8 +1163,9 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                 bytes += e.fileSize;
             }
         }
+        String lockNote = DownloadService.isRunning ? " (Busy)" : "";
         tvSelectedSummary.setText(String.format(Locale.US,
-                "%d selected\n%s", count, EntryAdapter.formatBytes(bytes)));
+                "%d selected\n%s%s", count, EntryAdapter.formatBytes(bytes), lockNote));
         btnStartDownload.setEnabled(count > 0 && !DownloadService.isRunning);
     }
 
@@ -1121,6 +1299,9 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
 
     @Override
     public void onFileVerified(ZipEntryInfo info) {
+        if (currentIndex != null && info != null) {
+            settingsStore.recordArchiveCompleted(currentIndex.fingerprint, info.baseName);
+        }
         runOnUiThread(this::refreshHistoryCards);
     }
 
