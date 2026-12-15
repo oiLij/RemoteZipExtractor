@@ -1,4 +1,4 @@
-package com.remotezip.extractor.data
+package com.lijesh.remotezip.data
 
 import android.content.Context
 import org.json.JSONArray
