@@ -272,7 +272,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                     this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
             btnModeMultiId = View.generateViewId();
             btnMulti.setId(btnModeMultiId);
-            btnMulti.setText("Multi-Link (Season)");
+            btnMulti.setText("Multi-Link");
             btnMulti.setAllCaps(false);
             btnMulti.setLayoutParams(new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -358,7 +358,9 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         View current = target;
         while (current.getParent() instanceof ViewGroup) {
             ViewGroup parent = (ViewGroup) current.getParent();
-            if (parent instanceof LinearLayout && parent.getId() != R.id.rootLayout) {
+            if (parent instanceof LinearLayout
+                    && ((LinearLayout) parent).getOrientation() == LinearLayout.VERTICAL
+                    && parent.getId() != R.id.rootLayout) {
                 if (parent.getChildCount() >= 3) {
                     return parent;
                 }
@@ -1145,7 +1147,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
 
     private void refreshInlineMultiRecentCard() {
         if (cardInlineMultiRecent == null || layoutInlineMultiRecentList == null) return;
-        if (!isMultiMode) {
+        if (!isMultiMode || currentIndex != null) {
             cardInlineMultiRecent.setVisibility(View.GONE);
             return;
         }
