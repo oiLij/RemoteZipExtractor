@@ -18,6 +18,7 @@ import androidx.core.app.NotificationCompat;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Locale;
 
@@ -36,6 +37,21 @@ public class DownloadService extends Service {
     public static volatile long pendingChunkSizeBytes = ZipDownloadEngine.DEFAULT_PART_SIZE;
     public static volatile boolean isRunning = false;
     public static volatile ZipDownloadEngine.ProgressState lastState;
+
+public static class MultiDownloadBatch {
+public final String url;
+public final File destDir;
+public final List<ZipEntryInfo> entries;
+
+public MultiDownloadBatch(String url, File destDir, List<ZipEntryInfo> entries) {
+this.url = url;
+this.destDir = destDir;
+this.entries = entries;
+}
+}
+
+public static final ArrayDeque<MultiDownloadBatch> pendingBatchQueue = new ArrayDeque<>();
+public static volatile int batchCompletedAccum = 0;
 
     private static volatile DownloadService activeInstance;
     private static volatile UiCallback uiCallback;
@@ -107,6 +123,8 @@ public class DownloadService extends Service {
                 }
             }
         } else if (ACTION_STOP.equals(action)) {
+            pendingBatchQueue.clear();
+            batchCompletedAccum = 0;
             if (engine != null) {
                 engine.cancel();
             } else {
@@ -130,6 +148,12 @@ public class DownloadService extends Service {
         } else {
             startForeground(NOTIF_ID, initial);
         }
+        launchEngineForCurrentPending();
+    }
+
+    private void launchEngineForCurrentPending() {
+        int workers = pendingWorkers;
+        long chunkSize = pendingChunkSizeBytes;
 
         final String url = pendingUrl;
         final File destDir = pendingDestDir;
@@ -161,10 +185,29 @@ public class DownloadService extends Service {
             @Override
             public void onComplete(int totalVerified) {
                 settingsStore.clearPartialFile();
+                MultiDownloadBatch next = pendingBatchQueue.pollFirst();
+                if (next != null && next.entries != null && !next.entries.isEmpty()) {
+                    batchCompletedAccum += totalVerified;
+                    pendingUrl = next.url;
+                    pendingDestDir = next.destDir;
+                    pendingEntries = next.entries;
+                    ZipDownloadEngine.ProgressState s = lastState != null ? lastState : new ZipDownloadEngine.ProgressState();
+                    s.status = "Starting next archive (" + (pendingBatchQueue.size() + 1) + " left)...";
+                    s.activeWorkers = 0;
+                    s.speedBytesPerSec = 0;
+                    lastState = s;
+                    if (s.currentFilename != null) {
+                        notifManager.notify(NOTIF_ID, buildNotification(s));
+                    }
+                    launchEngineForCurrentPending();
+                    return;
+                }
+                int grandTotal = batchCompletedAccum + totalVerified;
+                batchCompletedAccum = 0;
                 ZipDownloadEngine.ProgressState s = lastState != null ? lastState : new ZipDownloadEngine.ProgressState();
                 s.status = "COMPLETED";
-                s.verifiedCount = totalVerified;
-                if (s.totalFiles == 0) s.totalFiles = totalVerified;
+                s.verifiedCount = grandTotal;
+                if (s.totalFiles < grandTotal) s.totalFiles = grandTotal;
                 s.activeWorkers = 0;
                 s.speedBytesPerSec = 0;
                 lastState = s;
@@ -173,16 +216,18 @@ public class DownloadService extends Service {
                 stopForeground(STOP_FOREGROUND_DETACH);
                 notifManager.notify(NOTIF_ID, buildDoneNotification(
                         "Download Complete",
-                        "All " + totalVerified + " file(s) verified (CRC32 OK)."
+                        "All " + grandTotal + " file(s) verified (CRC32 OK)."
                 ));
                 UiCallback cb = uiCallback;
-                if (cb != null) cb.onComplete(totalVerified);
+                if (cb != null) cb.onComplete(grandTotal);
                 stopSelf();
             }
 
             @Override
             public void onError(String message) {
                 persistCurrentPartial(lastState, destDir);
+                pendingBatchQueue.clear();
+                batchCompletedAccum = 0;
                 ZipDownloadEngine.ProgressState s = lastState != null ? lastState : new ZipDownloadEngine.ProgressState();
                 String msg = message != null ? message : "Unknown error";
                 s.status = msg.toUpperCase(Locale.ROOT).startsWith("ERROR") ? msg : "ERROR: " + msg;
@@ -192,7 +237,7 @@ public class DownloadService extends Service {
                 isRunning = false;
                 releaseLocks();
                 stopForeground(STOP_FOREGROUND_DETACH);
-                notifManager.notify(NOTIF_ID, buildDoneNotification("Download Error", message));
+                notifManager.notify(NOTIF_ID, buildDoneNotification("Download Error", msg));
                 UiCallback cb = uiCallback;
                 if (cb != null) cb.onError(message);
                 stopSelf();
@@ -201,6 +246,8 @@ public class DownloadService extends Service {
             @Override
             public void onCancelled() {
                 persistCurrentPartial(lastState, destDir);
+                pendingBatchQueue.clear();
+                batchCompletedAccum = 0;
                 ZipDownloadEngine.ProgressState s = lastState != null ? lastState : new ZipDownloadEngine.ProgressState();
                 s.status = "CANCELLED";
                 s.activeWorkers = 0;
