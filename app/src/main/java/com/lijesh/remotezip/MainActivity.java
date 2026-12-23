@@ -58,7 +58,7 @@ import com.google.android.material.textfield.TextInputLayout;
 import java.io.File;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayDeque;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -106,7 +106,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
     private String activeMultiSessionName = "";
     private final List<MultiSessionStore.LinkEntry> activeMultiLinks = new ArrayList<>();
     private final Map<ZipEntryInfo, String> entrySourceUrlMap = new IdentityHashMap<>();
-    private final ArrayDeque<MultiDownloadBatch> multiDownloadQueue = new ArrayDeque<>();
+    
     private MultiSessionStore.WelcomeDialogController welcomeDialogController;
 
     // Programmatically injected Mode Toggle, Link Health Card, & Inline Multi Recent Card
@@ -118,15 +118,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
     private MaterialCardView cardInlineMultiRecent;
     private LinearLayout layoutInlineMultiRecentList;
 
-    private static class MultiDownloadBatch {
-        final String url;
-        final List<ZipEntryInfo> entries;
-
-        MultiDownloadBatch(String url, List<ZipEntryInfo> entries) {
-            this.url = url;
-            this.entries = entries;
-        }
-    }
+    
 
     private ActivityResultLauncher<Intent> folderPickerLauncher;
 
@@ -230,7 +222,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
             String cleanErr = s.status != null
                ? s.status.replaceFirst("(?i)^(error\\s*:\\s*)+", "")
                : "Unknown error";
-            tvDashSpeed.setText("Error: " + cleanErr);
+            if (cleanErr.isEmpty() || cleanErr.equalsIgnoreCase("error")) { cleanErr = "Unknown error"; } if (cleanErr.toUpperCase(Locale.ROOT).startsWith("ERROR ")) { tvDashSpeed.setText(cleanErr); } else { tvDashSpeed.setText("Error: " + cleanErr); }
             tvDashWorkers.setText("Tap Update Expired Link if URL expired");
             btnClearTemp.setEnabled(true);
             return;
@@ -922,7 +914,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         btnUpdateLink.setOnClickListener(v -> showUpdateLinkDialog(false));
 
         btnStop.setOnClickListener(v -> {
-            multiDownloadQueue.clear();
+            DownloadService.pendingBatchQueue.clear(); DownloadService.batchCompletedAccum = 0;
             Intent i = new Intent(this, DownloadService.class).setAction(DownloadService.ACTION_STOP);
             startService(i);
         });
@@ -2306,7 +2298,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
 
     private void launchDownload(String url, String subFolder, File destDir, List<ZipEntryInfo> selected) {
         expiredPromptShown = false;
-        multiDownloadQueue.clear();
+        DownloadService.pendingBatchQueue.clear(); DownloadService.batchCompletedAccum = 0;
 
         if (!isMultiMode) {
             settingsStore.saveSelection(url, subFolder, currentIndex.fingerprint, selected);
@@ -2324,13 +2316,13 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         }
 
         for (Map.Entry<String, List<ZipEntryInfo>> batch : groupedByUrl.entrySet()) {
-            multiDownloadQueue.addLast(new MultiDownloadBatch(batch.getKey(), batch.getValue()));
+            DownloadService.pendingBatchQueue.addLast(new DownloadService.MultiDownloadBatch(batch.getKey(), destDir, batch.getValue()));
         }
 
-        MultiDownloadBatch first = multiDownloadQueue.pollFirst();
+        DownloadService.MultiDownloadBatch first = DownloadService.pendingBatchQueue.pollFirst();
         if (first != null) {
             saveActiveSessionToRecent();
-            startServiceBatch(first.url, destDir, first.entries);
+            startServiceBatch(first.url, first.destDir, first.entries);
         }
     }
 
@@ -2410,12 +2402,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
     @Override
     public void onComplete(int totalVerified) {
         runOnUiThread(() -> {
-            MultiDownloadBatch nextBatch = multiDownloadQueue.pollFirst();
-            if (nextBatch != null && DownloadService.pendingDestDir != null) {
-                Toast.makeText(this, "Part finished — starting next archive...", Toast.LENGTH_SHORT).show();
-                startServiceBatch(nextBatch.url, DownloadService.pendingDestDir, nextBatch.entries);
-                return;
-            }
+            
             if (isMultiMode) {
                 saveActiveSessionToRecent();
             }
@@ -2429,7 +2416,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
     @Override
     public void onError(String message) {
         runOnUiThread(() -> {
-            multiDownloadQueue.clear();
+            
             Toast.makeText(this, "Error: " + message, Toast.LENGTH_LONG).show();
             tvDashSpeed.setText("Error: " + message);
             tvDashWorkers.setText("Tap Update Expired Link if URL expired");
@@ -2442,7 +2429,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
     @Override
     public void onCancelled() {
         runOnUiThread(() -> {
-            multiDownloadQueue.clear();
+            
             Toast.makeText(this, "Stopped. Completed chunks kept for resume.", Toast.LENGTH_SHORT).show();
             tvDashSpeed.setText("Stopped (chunks saved for resume)");
             tvDashWorkers.setText("Workers: 0/" + settingsStore.getWorkers());
