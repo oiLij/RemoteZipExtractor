@@ -190,11 +190,106 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         DownloadService.setUiCallback(this);
         updateBatteryButtonVisibility();
         btnClearTemp.setEnabled(!DownloadService.isRunning);
+        syncDashboardFromServiceState();
         refreshHistoryCards();
         refreshInlineMultiRecentCard();
         if (welcomeDialogController != null) {
             welcomeDialogController.refreshPermissions();
         }
+    }
+
+    private void syncDashboardFromServiceState() {
+        ZipDownloadEngine.ProgressState s = DownloadService.lastState;
+        if (s == null) return;
+
+        if (DownloadService.isRunning) {
+            onProgress(s);
+            return;
+        }
+
+        String statusUpper = s.status != null ? s.status.toUpperCase(Locale.ROOT) : "";
+        boolean looksCompleted = s.totalFiles > 0
+                && (s.verifiedCount >= s.totalFiles
+                || statusUpper.contains("COMPLET")
+                || statusUpper.contains("VERIFIED")
+                || statusUpper.contains("DONE"));
+
+        if (looksCompleted) {
+            applyCompletedDashboardUi(s.totalFiles);
+            updateSelectedSummary();
+            return;
+        }
+        if (statusUpper.contains("CANCEL") || statusUpper.contains("STOP")) {
+            tvDashSpeed.setText("Stopped (chunks saved for resume)");
+            tvDashWorkers.setText("Workers: 0/" + settingsStore.getWorkers());
+            btnPauseResume.setText("Pause");
+            btnClearTemp.setEnabled(true);
+            return;
+        }
+        if (statusUpper.contains("ERROR") || statusUpper.contains("FAIL")) {
+            tvDashSpeed.setText("Error: " + s.status);
+            tvDashWorkers.setText("Tap Update Expired Link if URL expired");
+            btnClearTemp.setEnabled(true);
+            return;
+        }
+
+        // Fallback if service ended while paused and lastState stayed on a mid-transfer snapshot
+        if (DownloadService.pendingDestDir != null
+                && DownloadService.pendingEntries != null
+                && !DownloadService.pendingEntries.isEmpty()) {
+            final File destDir = DownloadService.pendingDestDir;
+            final List<ZipEntryInfo> entries = new ArrayList<>(DownloadService.pendingEntries);
+            new Thread(() -> {
+                int validCount = 0;
+                for (ZipEntryInfo e : entries) {
+                    File target = new File(destDir, e.baseName);
+                    if (SettingsStore.isValidFile(target, e)) {
+                        validCount++;
+                    }
+                }
+                final int finalValid = validCount;
+                final int finalTotal = entries.size();
+                runOnUiThread(() -> {
+                    if (DownloadService.isRunning) return;
+                    if (finalValid >= finalTotal && finalTotal > 0) {
+                        applyCompletedDashboardUi(finalTotal);
+                    } else {
+                        tvDashSpeed.setText("Idle (transfer ended)");
+                        tvDashWorkers.setText("Workers: 0/" + settingsStore.getWorkers());
+                        btnPauseResume.setText("Pause");
+                        btnClearTemp.setEnabled(true);
+                    }
+                    refreshHistoryCards();
+                    updateSelectedSummary();
+                });
+            }).start();
+        } else {
+            tvDashSpeed.setText("Idle");
+            tvDashWorkers.setText("Workers: 0/" + settingsStore.getWorkers());
+            btnPauseResume.setText("Pause");
+            btnClearTemp.setEnabled(true);
+        }
+    }
+
+    private void applyCompletedDashboardUi(int totalVerified) {
+        tvDashSpeed.setText("COMPLETED ✓ (" + totalVerified + " file(s) verified)");
+        tvDashWorkers.setText("Workers: 0/" + settingsStore.getWorkers());
+        pbFile.setProgress(100);
+        pbSeason.setProgress(100);
+        tvDashFile.setText("All " + totalVerified + " file(s) verified");
+        tvDashFileStats.setText("CRC32 verified ✓");
+        ZipDownloadEngine.ProgressState s = DownloadService.lastState;
+        if (s != null && s.seasonTotalBytes > 0) {
+            String totalStr = EntryAdapter.formatBytes(s.seasonTotalBytes);
+            tvDashSeasonStats.setText(String.format(Locale.US,
+                    "Verified: %d/%d • Total: %s / %s (100%%)",
+                    totalVerified, totalVerified, totalStr, totalStr));
+        } else {
+            tvDashSeasonStats.setText(String.format(Locale.US,
+                    "Verified: %d/%d (100%%)", totalVerified, totalVerified));
+        }
+        btnPauseResume.setText("Pause");
+        btnClearTemp.setEnabled(true);
     }
 
     @Override
@@ -272,7 +367,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                     this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
             btnModeMultiId = View.generateViewId();
             btnMulti.setId(btnModeMultiId);
-            btnMulti.setText("Multi-Link (Season)");
+            btnMulti.setText("Multi-Link");
             btnMulti.setAllCaps(false);
             btnMulti.setLayoutParams(new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -358,7 +453,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
         View current = target;
         while (current.getParent() instanceof ViewGroup) {
             ViewGroup parent = (ViewGroup) current.getParent();
-            if (parent instanceof LinearLayout && parent.getId() != R.id.rootLayout) {
+            if (parent instanceof LinearLayout && ((LinearLayout) parent).getOrientation() == LinearLayout.VERTICAL && parent.getId() != R.id.rootLayout) {
                 if (parent.getChildCount() >= 3) {
                     return parent;
                 }
@@ -1145,7 +1240,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
 
     private void refreshInlineMultiRecentCard() {
         if (cardInlineMultiRecent == null || layoutInlineMultiRecentList == null) return;
-        if (!isMultiMode) {
+        if (!isMultiMode || currentIndex != null) {
             cardInlineMultiRecent.setVisibility(View.GONE);
             return;
         }
@@ -2322,9 +2417,7 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
                 saveActiveSessionToRecent();
             }
             Toast.makeText(this, "All " + totalVerified + " file(s) CRC32 verified!", Toast.LENGTH_LONG).show();
-            tvDashSpeed.setText("COMPLETED ✓ (" + totalVerified + " file(s) verified)");
-            tvDashWorkers.setText("Workers: 0/" + settingsStore.getWorkers());
-            btnClearTemp.setEnabled(true);
+            applyCompletedDashboardUi(totalVerified);
             refreshHistoryCards();
             updateSelectedSummary();
         });
