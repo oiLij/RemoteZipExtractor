@@ -227,7 +227,10 @@ public class MainActivity extends AppCompatActivity implements DownloadService.U
             return;
         }
         if (statusUpper.contains("ERROR") || statusUpper.contains("FAIL")) {
-            tvDashSpeed.setText("Error: " + s.status);
+            String cleanErr = s.status != null
+               ? s.status.replaceFirst("(?i)^(error\\s*:\\s*)+", "")
+               : "Unknown error";
+            tvDashSpeed.setText("Error: " + cleanErr);
             tvDashWorkers.setText("Tap Update Expired Link if URL expired");
             btnClearTemp.setEnabled(true);
             return;
