@@ -161,8 +161,14 @@ public class DownloadService extends Service {
             @Override
             public void onComplete(int totalVerified) {
                 settingsStore.clearPartialFile();
+                ZipDownloadEngine.ProgressState s = lastState != null ? lastState : new ZipDownloadEngine.ProgressState();
+                s.status = "COMPLETED";
+                s.verifiedCount = totalVerified;
+                if (s.totalFiles == 0) s.totalFiles = totalVerified;
+                s.activeWorkers = 0;
+                s.speedBytesPerSec = 0;
+                lastState = s;
                 isRunning = false;
-                lastState = null;
                 releaseLocks();
                 stopForeground(STOP_FOREGROUND_DETACH);
                 notifManager.notify(NOTIF_ID, buildDoneNotification(
@@ -177,8 +183,13 @@ public class DownloadService extends Service {
             @Override
             public void onError(String message) {
                 persistCurrentPartial(lastState, destDir);
+                ZipDownloadEngine.ProgressState s = lastState != null ? lastState : new ZipDownloadEngine.ProgressState();
+                String msg = message != null ? message : "Unknown error";
+                s.status = msg.toUpperCase(Locale.ROOT).startsWith("ERROR") ? msg : "ERROR: " + msg;
+                s.activeWorkers = 0;
+                s.speedBytesPerSec = 0;
+                lastState = s;
                 isRunning = false;
-                lastState = null;
                 releaseLocks();
                 stopForeground(STOP_FOREGROUND_DETACH);
                 notifManager.notify(NOTIF_ID, buildDoneNotification("Download Error", message));
@@ -190,8 +201,12 @@ public class DownloadService extends Service {
             @Override
             public void onCancelled() {
                 persistCurrentPartial(lastState, destDir);
+                ZipDownloadEngine.ProgressState s = lastState != null ? lastState : new ZipDownloadEngine.ProgressState();
+                s.status = "CANCELLED";
+                s.activeWorkers = 0;
+                s.speedBytesPerSec = 0;
+                lastState = s;
                 isRunning = false;
-                lastState = null;
                 releaseLocks();
                 stopForeground(STOP_FOREGROUND_REMOVE);
                 UiCallback cb = uiCallback;
